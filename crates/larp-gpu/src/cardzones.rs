@@ -938,6 +938,44 @@ fn between(queue: usize, late: u64) -> Gaps {
     gaps
 }
 
+/// A partition of the already landed list intervals, before the two rankings
+/// are truncated. Do not feed in gaps or last-stage totals. Interval labels
+/// describe the leading command, not the exclusive cost of a shader.
+#[derive(Default, Debug, PartialEq)]
+struct WorkTicks {
+    draws: u64,
+    dispatches: u64,
+    upscale: u64,
+    rt_build: u64,
+    texture: u64,
+    other_layer: u64,
+    other: u64,
+}
+
+impl WorkTicks {
+    fn record(&mut self, name: &str, ticks: u64) {
+        let bucket = match name {
+            "draws" => &mut self.draws,
+            n if n.starts_with(DRAWS) => &mut self.draws,
+            "dispatches" => &mut self.dispatches,
+            // LARP_SHADER_NAMES may add a readable name before the stage and hash.
+            n if n.starts_with("compute ") || (n.ends_with(']') && n.contains(" [compute ")) => {
+                &mut self.dispatches
+            }
+            "layer: FSR upscaling" | "layer: DittoSR upscaling" | "layer: DLSS upscaling" => {
+                &mut self.upscale
+            }
+            "layer: ray-tracing structure builds" => &mut self.rt_build,
+            "layer: texture uploads"
+            | "layer: mip handles' copies"
+            | "layer: uploads into texture objects" => &mut self.texture,
+            n if n.starts_with("layer: ") => &mut self.other_layer,
+            _ => &mut self.other,
+        };
+        *bucket += ticks;
+    }
+}
+
 /// With `LARP_CARD_TIMES`, behind the frame line: the card's time since
 /// the last report by what ran, over the frames presented since. Per queue the sum of all
 /// stretches a frame and the marks full lists did not take; then the
@@ -977,12 +1015,28 @@ pub(crate) fn report() {
         let ms = |ticks: u64| ticks as f64 * 1e3 / hz as f64;
         queues[queue] = (sums.values().map(|s| ms(s.ticks)).sum::<f64>() / frames, sums.len());
         let tag = ["", " (compute queue)"][queue];
+        let mut work = WorkTicks::default();
         for (name, s) in &sums {
+            work.record(name, s.ticks);
             if let Some(programs) = name.strip_prefix(DRAWS) {
                 let last = programs.rsplit(" + ").next().unwrap_or(programs);
                 *last_stage.entry(last.to_owned()).or_default() += ms(s.ticks) / frames;
             }
         }
+        let per_frame = |ticks| ms(ticks) / frames;
+        tracing::info!(
+            "queue work by label (LARP_CARD_TIMES) queue={} frames={frames:.0} kinds={} ms_per_frame \
+             draws={:.4} dispatches={:.4} upscale={:.4} rt_build={:.4} texture={:.4} other_layer={:.4} other={:.4}",
+            ["graphics", "compute"][queue],
+            sums.len(),
+            per_frame(work.draws),
+            per_frame(work.dispatches),
+            per_frame(work.upscale),
+            per_frame(work.rt_build),
+            per_frame(work.texture),
+            per_frame(work.other_layer),
+            per_frame(work.other),
+        );
         all.extend(
             sums.into_iter()
                 .map(|(name, s)| (ms(s.ticks) / frames, s.stretches as f64 / frames, ms(s.longest), format!("{name}{tag}"))),
@@ -1105,8 +1159,41 @@ pub(crate) fn program(stage: &str, hash: &str) -> Cow<'static, str> {
 
 #[cfg(test)]
 mod name_tests {
-    use super::{AFTER_UPSCALER, START};
+    use super::{AFTER_UPSCALER, START, WorkTicks};
     use crate::ffx::Library;
+
+    #[test]
+    fn work_totals_include_the_long_tail_and_count_each_stretch_once() {
+        let mut work = WorkTicks::default();
+        for index in 0..80 {
+            work.record(&format!("draws: mesh {index:016x} + pixel abc"), 1);
+        }
+        work.record("draws", 2);
+        work.record("dispatches", 3);
+        work.record("compute 39f0e9aeb156a61c", 4);
+        work.record("Final Gather [compute 2dc364df5d3278b8]", 5);
+        work.record(crate::fsr::card_name(Library::Amd), 6);
+        work.record("layer: ray-tracing structure builds", 7);
+        work.record("layer: texture uploads", 8);
+        work.record("layer: mip handles' copies", 9);
+        work.record("layer: uploads into texture objects", 10);
+        work.record("layer: copies back behind the lists", 11);
+        work.record(START, 12);
+        work.record(AFTER_UPSCALER, 13);
+        work.record("unclassified", 14);
+        assert_eq!(
+            work,
+            WorkTicks {
+                draws: 82,
+                dispatches: 12,
+                upscale: 6,
+                rt_build: 7,
+                texture: 27,
+                other_layer: 11,
+                other: 39,
+            }
+        );
+    }
 
     /// The card's time is summed by a mark's name: two kinds of work under
     /// one name are one row, and a name changed changes the rows a report
