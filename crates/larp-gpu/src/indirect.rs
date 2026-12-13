@@ -334,6 +334,33 @@ fn clamp() -> Option<&'static Clamp> {
         .as_ref()
 }
 
+const SPLIT_SOURCE: &str = include_str!("indirect_split.hlsl");
+
+/// Only for bound_split's single, uncounted dispatch. Keep the general
+/// pipeline for checks, blob identification and platforms without this path.
+fn split_clamp() -> Option<&'static Clamp> {
+    static SINGLE: std::sync::OnceLock<Option<Clamp>> = std::sync::OnceLock::new();
+    SINGLE
+        .get_or_init(|| {
+            let h = host()?;
+            if !h.is_amd() || crate::host::on_wine() {
+                return None;
+            }
+            match make_from(&h.device, SPLIT_SOURCE) {
+                Ok(c) => {
+                    tracing::info!("indirect dispatch: using the AMD single-record split clamp");
+                    Some(c)
+                }
+                Err(e) => {
+                    tracing::warn!(error = %e, "single-record clamp unavailable, using the general clamp");
+                    None
+                }
+            }
+        })
+        .as_ref()
+        .or_else(clamp)
+}
+
 /// The clamp's pipeline: one of our own that any run can make, for what
 /// the host says of itself in a pipeline's cached blob
 /// (`crate::pipeline::blobs`).
@@ -466,7 +493,7 @@ pub(crate) const PART_BYTES: u64 = 12;
 pub(crate) fn bound_split(list: &HostList, src: (&ID3D12Resource, u64)) -> Option<(ID3D12Resource, u64)> {
     let spec = (2, 12, 1);
     validate_layout(spec, src.1, None)?;
-    let (c, budget) = (clamp()?, list.budget()?);
+    let (c, budget) = (split_clamp()?, list.budget()?);
     let bytes = u64::from(SPLIT) * PART_BYTES;
     let (dst, at) = list.indirect_slot(bytes)?;
     clamp_into_at(list, c, (&dst, at), budget, src, None, spec, IN_PARTS).then_some((dst, at))
@@ -797,7 +824,7 @@ mod clamp_shader_tests {
     use windows::Win32::System::Threading::{CreateEventW, INFINITE, WaitForSingleObject};
     use windows::core::{Interface, PCSTR, s};
 
-    use super::{IN_PARTS, SOURCE, make_for, record_clamp_at};
+    use super::{IN_PARTS, PART, PART_BYTES, SOURCE, SPLIT, SPLIT_SOURCE, make_for, record_clamp_at};
 
     #[test]
     fn clamp_shader_compiles_and_uses_group_aggregated_atomics() {
@@ -807,13 +834,27 @@ mod clamp_shader_tests {
         assert!(!SOURCE.contains("InterlockedAdd(budget[5], 1u"));
         assert!(SOURCE.contains("if (c > BUDGET - total_cost) {\n                total_cost = BUDGET + 1u;\n                break;\n            }"));
 
+        assert!(compiled_size(SOURCE) > 0);
+    }
+
+    #[test]
+    fn single_record_shader_matches_split_layout_and_compiles_without_group_barriers() {
+        assert_eq!(PART_BYTES, 12);
+        assert!(SPLIT_SOURCE.contains(&format!("uint PART = {PART}u;")));
+        assert!(SPLIT_SOURCE.contains(&format!("uint SPLIT = {SPLIT};")));
+        assert!(SPLIT_SOURCE.contains("[numthreads(1, 1, 1)]"));
+        assert!(!SPLIT_SOURCE.contains("GroupMemoryBarrier"));
+        assert!(compiled_size(SPLIT_SOURCE) > 0);
+    }
+
+    fn compiled_size(source: &str) -> usize {
         let mut code: Option<ID3DBlob> = None;
         let mut errors: Option<ID3DBlob> = None;
-        // SAFETY: static source string and entry/target literals live for the call.
+        // SAFETY: the source string and entry/target literals live for the call.
         let res = unsafe {
             D3DCompile(
-                SOURCE.as_ptr().cast(),
-                SOURCE.len(),
+                source.as_ptr().cast(),
+                source.len(),
                 PCSTR::null(),
                 None,
                 None,
@@ -828,7 +869,7 @@ mod clamp_shader_tests {
         assert!(res.is_ok(), "indirect clamp shader failed to compile: {res:?}");
         let blob = code.expect("compiled DXBC blob");
         // SAFETY: valid COM blob returned by D3DCompile.
-        assert!(unsafe { blob.GetBufferSize() } > 0);
+        unsafe { blob.GetBufferSize() }
     }
 
     #[test]
@@ -1206,7 +1247,10 @@ mod tests {
         let host = crate::host::host().expect("a D3D12 host");
         // Around what two parts held, the final gather at 2960x1664 and
         // 3840x2160, the most the parts hold, and one group over it.
-        for given in [131_070, 131_071, 153_920, 259_200, SPLIT * PART, SPLIT * PART + 1] {
+        for given in [
+            0, 1, PART, PART + 1, 115_200, 131_070, 131_071, 153_920, 259_200,
+            SPLIT * PART, SPLIT * PART + 1, u32::MAX,
+        ] {
             let records = records_on_the_card(host, given);
             assert_eq!(records.map(|record| record[0]), parts(given), "{given} groups: {records:?}");
             assert!(records.iter().all(|record| record[1..] == [1, 1]), "{given} groups: {records:?}");

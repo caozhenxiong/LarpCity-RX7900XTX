@@ -776,18 +776,23 @@ struct Scratch {
     constants: Vec<u32>,
     /// [`State::set_targets`]: the host's render target views.
     rtvs: Vec<D3D12_CPU_DESCRIPTOR_HANDLE>,
-    /// [`State::table_lists`]: the words of the stage's own lists, where
-    /// the stage reads each table's list, and the entries one table
-    /// selects.
+    tables: TableScratch,
+}
+
+/// Temporary lists, placements and entry selections for [`State::table_lists`].
+#[derive(Default)]
+struct TableScratch {
     words: Vec<u32>,
     starts: Vec<Placed>,
     selected: Vec<u32>,
+    viewed: Vec<(u32, ResourceType)>,
 }
 
 impl Scratch {
     fn clear(&mut self) {
         use crate::host::Reuse;
-        let Scratch { values, made, addresses, constants, rtvs, words, starts, selected } = self;
+        let Scratch { values, made, addresses, constants, rtvs, tables } = self;
+        let TableScratch { words, starts, selected, viewed } = tables;
         values.reuse();
         made.reuse();
         addresses.reuse();
@@ -796,6 +801,7 @@ impl Scratch {
         words.reuse();
         starts.reuse();
         selected.reuse();
+        viewed.reuse();
     }
 }
 
@@ -1020,6 +1026,128 @@ impl Reads<'_> {
 
     fn has(&self, k: u32) -> bool {
         self.names(k) || self.picks.binary_search(&k).is_ok()
+    }
+}
+
+/// Entries that the stage reads as slots even though the table names their bytes by place.
+fn select_slot_views(
+    built: &Built,
+    reads: Reads<'_>,
+    slot_bits: &[u64],
+    every_slot: bool,
+    viewed: &mut Vec<(u32, ResourceType)>,
+) {
+    viewed.clear();
+    if !every_slot && slot_bits.is_empty() {
+        return;
+    }
+    viewed.extend(built.bytes.iter().copied().filter_map(|k| {
+        let slot = usize::from(k);
+        if !(every_slot || slot_bits.get(slot / 64).is_some_and(|w| w & 1 << (slot % 64) != 0))
+            || !reads.has(u32::from(k))
+        {
+            return None;
+        }
+        let entry = usize::from(*built.at.get(slot)?).checked_sub(1)?;
+        Some((u32::from(k), entry_kind(*built.entries.get(entry)?)))
+    }));
+}
+
+#[cfg(test)]
+mod slot_view_selection_tests {
+    use super::*;
+
+    #[test]
+    fn slot_view_selection_keeps_order_and_layout_kind_across_binds() {
+        let mut built = Built {
+            bytes: vec![65, 2, 6, 1, 3, 4, 70, 90],
+            entries: vec![
+                crate::tablefill::UAV << crate::tablefill::CLASS_SHIFT,
+                crate::tablefill::SRV << crate::tablefill::CLASS_SHIFT,
+                crate::tablefill::CBV << crate::tablefill::CLASS_SHIFT,
+            ],
+            at: vec![0; 71],
+            ..Built::default()
+        };
+        built.at[65] = 1;
+        built.at[2] = 2;
+        built.at[6] = 2;
+        built.at[1] = 3;
+        built.at[4] = 999;
+        built.at[70] = 2;
+        let mut named = [None; 66];
+        named[65] = Some(ResourceType::Srv);
+        named[1] = Some(ResourceType::Cbv);
+        let reads = Reads { named: &named, bits: &[], picks: &[2, 3, 4, 70, 90] };
+        let mut viewed = Vec::new();
+
+        select_slot_views(&built, reads, &[0b1011100, 0b10], false, &mut viewed);
+        assert_eq!(viewed, [(65, ResourceType::Uav), (2, ResourceType::Srv)]);
+        select_slot_views(&built, reads, &[], true, &mut viewed);
+        assert_eq!(viewed, [
+            (65, ResourceType::Uav), (2, ResourceType::Srv), (1, ResourceType::Cbv), (70, ResourceType::Srv),
+        ]);
+        let capacity = viewed.capacity();
+        select_slot_views(&built, reads, &[], false, &mut viewed);
+        assert!(viewed.is_empty());
+        select_slot_views(&built, reads, &[0, 1 << 6], false, &mut viewed);
+        assert_eq!(viewed, [(70, ResourceType::Srv)]);
+        assert_eq!(viewed.capacity(), capacity);
+    }
+
+    #[test]
+    #[ignore = "manual CPU benchmark, run in release mode"]
+    fn benchmark_slot_view_selection_scratch_reuse() {
+        use std::hint::black_box;
+        use std::time::Instant;
+
+        let built = Built {
+            bytes: (0..96).collect(),
+            entries: (0..96).collect(),
+            at: (1..=96).collect(),
+            ..Built::default()
+        };
+        let reads = Reads { named: &[Some(ResourceType::Srv); 96], bits: &[], picks: &[] };
+        let bits = [1 << 4, 1 << 8];
+        let cases: [(&[u64], bool); 4] = [(&[], false), (&bits, false), (&[], false), (&[], true)];
+        let original = |built: &Built, slot_bits: &[u64], every_slot: bool| -> Vec<(u32, ResourceType)> {
+            built.bytes.iter().filter(|&&k| {
+                let slot = slot_bits.get(k as usize / 64).is_some_and(|w| w & 1 << (k % 64) != 0);
+                (every_slot || slot) && reads.has(u32::from(k))
+            }).filter_map(|&k| {
+                let entry = usize::from(*built.at.get(usize::from(k))?).checked_sub(1)?;
+                Some((u32::from(k), entry_kind(*built.entries.get(entry)?)))
+            }).collect()
+        };
+        let mut viewed = Vec::new();
+        for (bits, every) in cases {
+            select_slot_views(&built, reads, bits, every, &mut viewed);
+            assert_eq!(viewed, original(&built, bits, every));
+        }
+
+        let start = Instant::now();
+        let mut allocated = 0;
+        for (bits, every) in cases.into_iter().cycle().take(100_000) {
+            let result = original(black_box(&built), black_box(bits), black_box(every));
+            allocated += usize::from(result.capacity() != 0);
+            black_box(result);
+        }
+        let before = start.elapsed();
+        let mut viewed = Vec::new();
+        let start = Instant::now();
+        let mut grew = 0;
+        for (bits, every) in cases.into_iter().cycle().take(100_000) {
+            let capacity = viewed.capacity();
+            select_slot_views(black_box(&built), reads, black_box(bits), black_box(every), &mut viewed);
+            grew += usize::from(viewed.capacity() != capacity);
+            black_box(&viewed);
+        }
+        let after = start.elapsed();
+        assert!(allocated >= 50_000);
+        assert!((1..=2).contains(&grew));
+        eprintln!(
+            "slot views: original {before:?}, {allocated} batches allocating, reused {after:?}, {grew} batches growing",
+        );
     }
 }
 
@@ -5386,16 +5514,11 @@ impl State {
         use crate::descriptor::host::drawstat;
         #[cfg(feature = "diagnostics")]
         let _whole = (drawstat::span(drawstat::TABLES, drawstat::TABLES_T), drawstat::span(drawstat::LIST_BINDS, drawstat::LIST_T));
-        let mut words = std::mem::take(&mut self.scratch.words);
-        let mut starts = std::mem::take(&mut self.scratch.starts);
-        let mut selected = std::mem::take(&mut self.scratch.selected);
-        words.clear();
-        starts.clear();
-        let lists = (&mut words, &mut starts, &mut selected);
-        let handle = self.stage_lists(list, t, plan, compute, made, lists);
-        self.scratch.words = words;
-        self.scratch.starts = starts;
-        self.scratch.selected = selected;
+        let mut scratch = std::mem::take(&mut self.scratch.tables);
+        scratch.words.clear();
+        scratch.starts.clear();
+        let handle = self.stage_lists(list, t, plan, compute, made, &mut scratch);
+        self.scratch.tables = scratch;
         #[cfg(feature = "diagnostics")]
         if handle.is_none() {
             drawstat::add(drawstat::LIST_DROPPED, 1);
@@ -5403,9 +5526,7 @@ impl State {
         handle
     }
 
-    /// [`State::table_lists`], with the bind's vectors: the words of the
-    /// stage's own lists, where it reads each table's list, the entries a
-    /// table selects.
+    /// [`State::table_lists`], with its temporary lists and entry selections.
     ///
     /// A table's list is built at the first bind that reads it and found at
     /// later ones ([`State::stand`]). The stage reads it as it is, unless it
@@ -5426,8 +5547,9 @@ impl State {
         plan: &crate::pipeline::host::Plan,
         compute: bool,
         made: &mut Vec<(u8, u32)>,
-        (words, starts, selected): (&mut Vec<u32>, &mut Vec<Placed>, &mut Vec<u32>),
+        scratch: &mut TableScratch,
     ) -> Option<D3D12_GPU_DESCRIPTOR_HANDLE> {
+        let TableScratch { words, starts, selected, viewed } = scratch;
         #[cfg(feature = "diagnostics")]
         use crate::descriptor::host::drawstat;
         let Some(heap) = (match self.heaps[0] {
@@ -5538,18 +5660,7 @@ impl State {
             };
             let built = self.built_ref(compute, at);
             let len = built.words.len();
-            // The entries named by their bytes' place that the stage reads
-            // and whose word its program takes as a slot alone
-            // (`slot_views`): each with the class the layout names it as.
-            let viewed: Vec<(u32, ResourceType)> = built
-                .bytes
-                .iter()
-                .filter(|&&k| {
-                    let slot = table_plan.slot_bits.get(k as usize / 64).is_some_and(|w| w & 1 << (k % 64) != 0);
-                    (table_plan.every_slot || slot) && reads.has(u32::from(k))
-                })
-                .filter_map(|&k| Some((u32::from(k), entry_kind(*built.entries.get(usize::from(*built.at.get(k as usize)?).checked_sub(1)?)?))))
-                .collect();
+            select_slot_views(built, reads, &table_plan.slot_bits, table_plan.every_slot, viewed);
             if twins.is_empty() && viewed.is_empty() && reach as usize <= len {
                 starts.push(Placed { slot, source: Source::Table(at), len, chunk: built.chunk, offset: built.offset });
             } else {
@@ -5588,7 +5699,7 @@ impl State {
                 if table_plan.every_slot {
                     crate::tablefill::add(crate::tablefill::N::ByteViewsEvery, viewed.len() as u64);
                 }
-                for (k, kind) in viewed {
+                for &(k, kind) in viewed.iter() {
                     let word = self.view_entry(list, host, heap_key, table + u64::from(k) * 32, kind)?;
                     if let Some(w) = words.get_mut(start + k as usize) {
                         *w = word;
@@ -7070,10 +7181,7 @@ impl State {
             },
             None => None,
         };
-        let Some(signature) = matches!(kind, DRAW | INDEXED | DISPATCH | MESH)
-            .then(|| host_signature(kind, stride))
-            .flatten()
-        else {
+        let Some(signature) = host_signature(kind, stride) else {
             why("no host signature");
             return false;
         };
@@ -7090,9 +7198,10 @@ impl State {
         let exempt = based
             .and(p.stages.first())
             .and_then(|stage| crate::indirect::bounded(stage.shader.hash.as_str()));
-        let parts = based
-            .filter(|_| exempt.is_none())
-            .zip(host_signature(DISPATCH, crate::indirect::PART_BYTES as u32));
+        let (parts, signature) = split_signature(
+            based.filter(|_| exempt.is_none()), stride, signature, |bytes| host_signature(DISPATCH, bytes),
+        );
+        let scratch;
         let (bounded, at) = {
             args.refresh(list, arguments, len, Ask::sized(Who::Indirect, len));
             if let Some((s, at)) = &counter {
@@ -7111,14 +7220,15 @@ impl State {
             // binds a compute pipeline of its own and copies clamped active
             // records into a place of a scratch buffer.
             let unclamped = parts.is_none();
-            let bounded = if parts.is_some() {
-                crate::indirect::bound_split(list, (&args.buffer, offset))
+            let (bounded, at) = if parts.is_some() {
+                let Some((buffer, at)) = crate::indirect::bound_split(list, (&args.buffer, offset)) else {
+                    why("not bounded (no clamp, or arguments not 4-byte aligned)");
+                    return false;
+                };
+                scratch = buffer;
+                (&scratch, at)
             } else {
-                Some((args.buffer.clone(), offset))
-            };
-            let Some((bounded, at)) = bounded else {
-                why("not bounded (no clamp, or arguments not 4-byte aligned)");
-                return false;
+                (&args.buffer, offset)
             };
             #[cfg(feature = "diagnostics")]
             note_based(exempt, parts.is_some().then_some(p));
@@ -7127,7 +7237,7 @@ impl State {
             #[cfg(feature = "diagnostics")]
             let checked = exempt.is_some() && {
                 let tag = p.stages.first().and_then(|s| u32::from_str_radix(s.shader.hash.get(..8)?, 16).ok());
-                crate::indirect::record_check(list, (&bounded, at), tag.unwrap_or(u32::MAX))
+                crate::indirect::record_check(list, (bounded, at), tag.unwrap_or(u32::MAX))
             };
             #[cfg(not(feature = "diagnostics"))]
             let checked = false;
@@ -7180,19 +7290,19 @@ impl State {
         // SAFETY: an open list with everything set; the scratch buffer and
         // host copies are kept alive by the list, and the signature is cached.
         unsafe {
-            if let Some(((param, dword), signature)) = &parts {
+            if let Some((param, dword)) = parts {
                 for part in 0..crate::indirect::SPLIT {
-                    list.list.SetComputeRoot32BitConstant(*param, part * crate::indirect::PART, *dword);
+                    list.list.SetComputeRoot32BitConstant(param, part * crate::indirect::PART, dword);
                     let at = at + u64::from(part) * crate::indirect::PART_BYTES;
-                    list.list.ExecuteIndirect(signature, 1, &bounded, at, None, 0);
+                    list.list.ExecuteIndirect(&signature, 1, bounded, at, None, 0);
                 }
-                list.list.SetComputeRoot32BitConstant(*param, 0, *dword);
-                self.sent.forget(true, *param);
+                list.list.SetComputeRoot32BitConstant(param, 0, dword);
+                self.sent.forget(true, param);
             } else {
                 list.list.ExecuteIndirect(
                     &signature,
                     max,
-                    &bounded,
+                    bounded,
                     at,
                     counter.as_ref().map(|(s, _)| &s.buffer),
                     counter.as_ref().map_or(0, |(s, at)| s.offset(*at)),
@@ -7298,6 +7408,25 @@ fn group_base(p: &crate::pipeline::host::HostPipeline) -> Option<(u32, u32)> {
     let base = RootType::Other(larp_shader::emit::USER_GROUP_BASE);
     let word = stage.translated().host.user_data.iter().find(|u| u.root == base)?;
     Some((param, word.index))
+}
+
+/// A split always dispatches. Reuse the original signature for a packed
+/// dispatch, and only look up a second signature for a padded one. If that
+/// fails the title's original record and signature still go together.
+fn split_signature<T>(
+    base: Option<(u32, u32)>,
+    stride: u32,
+    original: T,
+    lookup: impl FnOnce(u32) -> Option<T>,
+) -> (Option<(u32, u32)>, T) {
+    let packed = crate::indirect::PART_BYTES as u32;
+    if base.is_none() || stride == packed {
+        return (base, original);
+    }
+    match lookup(packed) {
+        Some(signature) => (base, signature),
+        None => (None, original),
+    }
 }
 
 /// The host command signature for one argument of `kind` with records
@@ -8072,6 +8201,16 @@ mod fixed_state_tests {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn split_signature_is_lazy_and_preserves_original_on_failure() {
+        let base = Some((2, 7));
+        let unused = |_| panic!("unexpected signature lookup");
+        assert_eq!(split_signature(None, 20, 1, unused), (None, 1));
+        assert_eq!(split_signature(base, 12, 1, unused), (base, 1));
+        assert_eq!(split_signature(base, 16, 1, Some), (base, 12));
+        assert_eq!(split_signature(base, 16, 1, |_| None), (None, 1));
+    }
 
     /// Valid draws keep the exact products the unchecked code computed:
     /// `rects * 3 * stride` (vertices) and `rects * 6 * stride` (scratch).
