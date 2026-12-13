@@ -1096,6 +1096,10 @@ mod registration_tests;
 mod retry_tests;
 
 #[cfg(test)]
+#[path = "created/opt03_warm.rs"]
+mod opt03_warm;
+
+#[cfg(test)]
 mod tests {
     use super::*;
 

@@ -5517,6 +5517,9 @@ impl<'a> Lower<'a> {
     fn f16_bits(&mut self, f: V, rtz: bool) -> V {
         let c = self.cur;
         let x = self.as_int(f);
+        if !rtz && super::bitcode::opt03::enabled() {
+            return self.s.m.opt03_half(c, x);
+        }
         let k = |l: &mut Self, v: u32| l.s.m.i32(v);
         let (k13, k16, k31) = (k(self, 13), k(self, 16), k(self, 31));
         let t = self.s.m.bin(c, Bin::LShr, x, k16);

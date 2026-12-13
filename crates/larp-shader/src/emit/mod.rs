@@ -98,6 +98,7 @@
 
 mod alike;
 mod bitcode;
+pub use bitcode::opt03::opt03_device;
 /// Typed buffer accesses run on the host GPU (normalized codes, d16 data).
 #[cfg(test)]
 mod buffer_tests;
@@ -423,6 +424,7 @@ pub fn translate(container: &[u8]) -> Result<HostShader, ShaderError> {
 fn translate_for_host(container: &[u8]) -> Result<HostShader, ShaderError> {
     let _zone = larp_tracy::zone!("shader: translate");
     let c = Container::parse(container)?;
+    let _profile = bitcode::opt03::enter(&c);
     let native = translated_program(&c)?;
     let p = crate::spill::build(&native)?;
     // Host ray queries in place of listed structure walks ([`sites`]); as before if that
