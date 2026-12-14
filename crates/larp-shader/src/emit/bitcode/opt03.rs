@@ -1,6 +1,6 @@
 //! RX 7900 XTX profile. The graph pass is restricted to audited programs.
-//! The independent Opt05 half conversion applies to the AMD wave64-capable
-//! profile only, without changing any wave size or resource declaration.
+//! The Opt05 half conversion applies to compute shaders on the AMD
+//! wave64-capable profile only, without changing any wave size or resource declaration.
 use super::{Bin, Cast, Module, Op, V, pred};
 use crate::emit;
 use std::cell::Cell;

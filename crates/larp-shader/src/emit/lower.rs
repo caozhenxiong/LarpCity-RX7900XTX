@@ -5517,9 +5517,9 @@ impl<'a> Lower<'a> {
     fn f16_bits(&mut self, f: V, rtz: bool) -> V {
         let c = self.cur;
         let x = self.as_int(f);
-        // Opt05: this conversion depends only on RNE and the AMD host
-        // profile. Keep the Opt03 program list for its separate graph pass.
-        if !rtz && super::bitcode::opt03::opt03_device() {
+        // Opt05 only changes RNE in compute programs. Preserve every
+        // graphics stage byte-for-byte, including mesh output contracts.
+        if !rtz && self.x.native.stage == HwStage::Cs && super::bitcode::opt03::opt03_device() {
             return self.s.m.opt05_half(c, x);
         }
         let k = |l: &mut Self, v: u32| l.s.m.i32(v);

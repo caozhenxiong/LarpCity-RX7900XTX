@@ -1781,6 +1781,65 @@ fn in_world_load(hooked: bool, hold: bool, phases_done: bool, hold_ended_ms: u64
     hooked && !hold && !phases_done && hold_ended_ms != 0 && now_ms.saturating_sub(hold_ended_ms) < WORLD_LOAD_WINDOW_MS
 }
 
+/// Entry point for the standalone warm-catalog process. Use the normal
+/// adapter identity, worker guards, replacement rules and blob lookup.
+/// No title is loaded and there are no new draw or creation records to
+/// persist. Only flush the compiler outputs and their own warm manifest.
+pub fn warm_catalog() -> Result<(), String> {
+    if preload_asked(std::env::var("LARP_PRELOAD").ok().as_deref()) {
+        return Err("unset LARP_PRELOAD for standalone catalog warming".into());
+    }
+    crate::host::host().ok_or("no D3D12 device")?;
+    crate::descriptor::host::probe_view_limit();
+    let path = super::blobs::entries_dir().ok_or("no persistent adapter-specific pipeline store")?;
+    println!("Offline pipeline store: {}", path.display());
+    let began = Instant::now();
+    listed();
+    let mut last = Instant::now();
+    while holding_input() || !LISTED_QUEUED.load(Ordering::Relaxed) || waiting() != 0 {
+        if last.elapsed() >= Duration::from_secs(10) {
+            let done = FINISHED.load(Ordering::Relaxed);
+            println!("Offline pipelines finished={done} pending={}", waiting());
+            last = Instant::now();
+        }
+        if began.elapsed() >= Duration::from_secs(1800) {
+            return Err("offline pipeline warmup timed out".into());
+        }
+        std::thread::sleep(Duration::from_millis(100));
+    }
+    if let Some(why) = crate::descriptor::host::device_removed() {
+        return Err(format!("D3D12 device removed: {why}"));
+    }
+    let finished = FINISHED.load(Ordering::Relaxed);
+    let skipped = SKIPPED_BAD.load(Ordering::Relaxed);
+    let failures = SHARED.lock().unwrap_or_else(|e| e.into_inner()).as_ref().map_or(0, |all| {
+        all.values().filter(|p| matches!(p.made.get(), Some(None))).count()
+    });
+    let start = Instant::now();
+    while super::blobs::queued_writes() > 0 && start.elapsed() < Duration::from_secs(PRELOAD_FLUSH_S) {
+        std::thread::sleep(Duration::from_millis(100));
+    }
+    super::blobs::end();
+    let pending = super::blobs::queued_writes();
+    let created = super::blobs::MADE.load(Ordering::Relaxed);
+    let loaded = super::blobs::LOADED.load(Ordering::Relaxed);
+    let passed = super::blobs::PASSED_OVER.load(Ordering::Relaxed);
+    let (hits, misses) = crate::shader_cache::counts();
+    println!(
+        "Offline warmup finished={finished} loaded={loaded} already_cached={passed} new={created} \
+         pending_writes={pending} skipped_bad={skipped} failures={failures} shader_hits={hits} \
+         shader_misses={misses} elapsed={:.2}s",
+        began.elapsed().as_secs_f64()
+    );
+    if finished == 0 || pending != 0 || skipped != 0 || failures != 0 {
+        return Err("incomplete offline pipeline warmup".into());
+    }
+    if let Some(count) = super::manifest::flush() {
+        println!("Wrote {} warm manifest entries", count.map_err(|e| e.to_string())?);
+    }
+    Ok(())
+}
+
 /// Queues every pipeline the list of earlier runs names
 /// (`super::created`), on a thread of its own, and starts the progress
 /// ([`progress`]). The title creates its first pipelines in its first

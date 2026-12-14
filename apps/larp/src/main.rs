@@ -117,6 +117,11 @@ enum Command {
         #[arg(long)]
         disasm: bool,
     },
+    /// Warm a copied pipeline catalog on this adapter without starting a title.
+    WarmCatalog {
+        /// Existing cache root with shaders/ and pipelines/ from a prior run.
+        cache: PathBuf,
+    },
     /// Run every shader found (containers, SGD5 files) through the
     /// translator and report what it cannot handle yet.
     Translate {
@@ -255,6 +260,22 @@ fn main() -> Result<()> {
             verbose,
             disasm,
         } => shader::run(paths, verbose || disasm, disasm),
+        Command::WarmCatalog { cache } => {
+            let cache = cache.canonicalize()?;
+            let shaders = cache.join("shaders");
+            let pipelines = cache.join("pipelines");
+            anyhow::ensure!(
+                shaders.is_dir()
+                    && pipelines.join("created-pipelines.bin").is_file()
+                    && pipelines.join("created-shaders.bin").is_file(),
+                "expected a populated shader and pipeline cache"
+            );
+            larp_gpu::pipeline::configure_graphics_pipeline_residency(false);
+            larp_gpu::pipeline::use_pipeline_cache(pipelines);
+            larp_gpu::shader_cache::use_shader_cache(shaders);
+            larp_gpu::shader_replace::open().map_err(anyhow::Error::msg)?;
+            larp_gpu::pipeline::warm_catalog().map_err(anyhow::Error::msg)
+        }
         Command::Translate {
             paths,
             validate,
