@@ -3,6 +3,7 @@
 本仓库基于本地 LarpCity 1.3.1 AMD 源码快照，包含截至 Opt55 的图形运行时、资源预读、着色器实验、监控脚本和测试。当前版本的离线测试与游戏内实测分开记录。
 
 - [Opt55 集成版、启动入口与离线验证](rx7900xtx/opt55/README.md) · [Opt55 游戏内实测报告](rx7900xtx/opt55/results-2026-12-14.md)
+- [Opt55 持续低帧诊断](rx7900xtx/opt55/diagnose-2026-12-14.md) · [50 个诊断窗口 CSV](rx7900xtx/opt55/diagnose-2026-12-14.csv)
 - [Opt54 阶段计时与 Opt55 着色器审计](rx7900xtx/opt55/shader/README.md)
 - [Opt47 集成版与测试步骤](rx7900xtx/opt47/README.md)
 - [Opt40 改动、运行配置及回退说明](rx7900xtx/opt40/README.md)
