@@ -1,5 +1,6 @@
-//! RX 7900 XTX profile. The audited compute set keeps its original group
-//! sizes, wave contracts, resource declarations and binding metadata.
+//! RX 7900 XTX profile. The graph pass is restricted to audited programs.
+//! The independent Opt05 half conversion applies to the AMD wave64-capable
+//! profile only, without changing any wave size or resource declaration.
 use super::{Bin, Cast, Module, Op, V, pred};
 use crate::emit;
 use std::cell::Cell;
@@ -43,13 +44,12 @@ pub(crate) fn enabled() -> bool {
 }
 
 impl Module {
-    /// Integer round-to-nearest-even. Preserve sign, infinities and the high
-    /// payload of every NaN. No native f32tof16, contraction or FP mode changes.
-    pub(crate) fn opt03_half(&mut self, b: usize, x: V) -> V {
+    /// Exact round-to-nearest-even. Avoid legacyF32ToF16 (can truncate).
+    /// Normals, infinities, signed zeros and NaN payloads use the same bits
+    /// as the integer path. No change to round-toward-zero conversions.
+    pub(crate) fn opt05_half(&mut self, b: usize, x: V) -> V {
         let k13 = self.i32(13);
         let k16 = self.i32(16);
-        let k23 = self.i32(23);
-        let k31 = self.i32(31);
         let one = self.i32(1);
         let shifted = self.bin(b, Bin::LShr, x, k16);
         let sign_bit = self.i32(0x8000);
@@ -66,27 +66,21 @@ impl Module {
         let overflow = self.cmp(b, pred::IUGE, n, inf);
         let normal = self.select(b, overflow, inf, n);
 
-        // For a < 2^-14, s is in 14..=31. Adding half-1 plus bit s
-        // implements the tie-to-even increment without a sticky-bit tree.
-        // E=0 always shifts by 31, so the implicit bit also rounds to zero.
-        // Elsewhere s may be zero: shift by s then 1, never by (s-1).
-        let e = self.bin(b, Bin::LShr, a, k23);
-        let k126 = self.i32(126);
-        let s = self.bin(b, Bin::Sub, k126, e);
-        let far = self.cmp(b, pred::IUGT, s, k31);
-        let s = self.select(b, far, k31, s);
-        let frac = self.i32(0x7f_ffff);
-        let hidden = self.i32(0x80_0000);
-        let mant = self.bin(b, Bin::And, a, frac);
-        let mant = self.bin(b, Bin::Or, mant, hidden);
-        let q = self.bin(b, Bin::LShr, mant, s);
-        let odd = self.bin(b, Bin::And, q, one);
-        let unit = self.bin(b, Bin::Shl, one, s);
-        let half = self.bin(b, Bin::LShr, unit, one);
-        let below = self.bin(b, Bin::Sub, half, one);
-        let sum = self.bin(b, Bin::Add, mant, below);
-        let sum = self.bin(b, Bin::Add, sum, odd);
-        let den = self.bin(b, Bin::LShr, sum, s);
+        // For |x| < 2^-14, 0.5 + |x| has exponent -1. One f32 ULP
+        // there is exactly one half subnormal unit (2^-24). One strict
+        // fadd thus rounds to that lattice, including ties and a carry
+        // to 0x400. The integer subtraction recovers its index. Flushing
+        // an f32 subnormal changes nothing: both results round to zero.
+        // No fast flags. Bitcasts and the magnitude mask separate the add
+        // from the producer. Other inputs never select this result.
+        let f32t = self.float();
+        let i32t = self.int(32);
+        let magnitude = self.cast(b, Cast::Bitcast, a, f32t);
+        let base = self.f32(0.5f32.to_bits());
+        let aligned = self.bin(b, Bin::Add, magnitude, base);
+        let bits = self.cast(b, Cast::Bitcast, aligned, i32t);
+        let origin = self.i32(0.5f32.to_bits());
+        let den = self.bin(b, Bin::Sub, bits, origin);
         let threshold = self.i32(0x3880_0000);
         let small = self.cmp(b, pred::IULT, a, threshold);
         let finite = self.select(b, small, den, normal);
@@ -187,6 +181,76 @@ impl Module {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn opt05_emitted_half_preserves_ties_carry_sign_and_payload() {
+        // Evaluate the actual SSA graph, independent of the HLSL benchmark.
+        let mut m = Module::default();
+        let b = m.new_block();
+        let ty = m.int(32);
+        let ft = m.float();
+        let input = m.undef(ty);
+        let V::Inst(out) = m.opt05_half(b, input) else {
+            panic!()
+        };
+        let mut values = vec![0u32; m.insts.len()];
+        let mut eval = |x: u32| {
+            for (i, ins) in m.insts.iter().enumerate() {
+                let get = |v| match v {
+                    V::Inst(k) => values[k as usize],
+                    v if v == input => x,
+                    v => m.float_k(v).unwrap().to_bits(),
+                };
+                values[i] = match ins.op {
+                    Op::Cast(Cast::Bitcast, v) => get(v),
+                    Op::Bin(Bin::Add, a, b) if ins.ty == ft => {
+                        (f32::from_bits(get(a)) + f32::from_bits(get(b))).to_bits()
+                    }
+                    Op::Bin(Bin::Add, a, b) => get(a).wrapping_add(get(b)),
+                    Op::Bin(Bin::Sub, a, b) => get(a).wrapping_sub(get(b)),
+                    Op::Bin(Bin::And, a, b) => get(a) & get(b),
+                    Op::Bin(Bin::Or, a, b) => get(a) | get(b),
+                    Op::Bin(Bin::LShr, a, b) => get(a) >> get(b),
+                    Op::Cmp(pred::IULT, a, b) => u32::from(get(a) < get(b)),
+                    Op::Cmp(pred::IUGT, a, b) => u32::from(get(a) > get(b)),
+                    Op::Cmp(pred::IUGE, a, b) => u32::from(get(a) >= get(b)),
+                    Op::Select(c, t, f) => {
+                        if get(c) != 0 {
+                            get(t)
+                        } else {
+                            get(f)
+                        }
+                    }
+                    _ => panic!("unexpected half conversion operation"),
+                };
+            }
+            values[out as usize]
+        };
+        for sign in [0u32, 0x8000_0000] {
+            let sign16 = sign >> 16;
+            for n in 0..1024 {
+                let tie = ((n as f32 + 0.5) * 2f32.powi(-24)).to_bits();
+                assert_eq!(eval(sign | (tie - 1)), sign16 | n);
+                assert_eq!(eval(sign | tie), sign16 | (n + (n & 1)));
+                assert_eq!(eval(sign | (tie + 1)), sign16 | (n + 1));
+            }
+            for (bits, half) in [
+                (0, 0),
+                (1, 0),
+                (0x007f_ffff, 0),
+                (0x3880_0000, 0x400),
+                (0x3f80_1000, 0x3c00),
+                (0x3f80_3000, 0x3c02),
+                (0x477f_efff, 0x7bff),
+                (0x477f_f000, 0x7c00),
+                (0x7f80_0000, 0x7c00),
+                (0x7f81_2345, 0x7e09),
+                (0x7fff_ffff, 0x7fff),
+            ] {
+                assert_eq!(eval(sign | bits), sign16 | half);
+            }
+        }
+    }
+
     #[test]
     fn profile_not_leaked_to_other_workers_or_nested_scopes() {
         assert!(selected(0xfd46520032208bed));

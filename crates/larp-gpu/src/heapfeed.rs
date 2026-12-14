@@ -197,6 +197,19 @@ pub(crate) struct Queued {
     pieces: u32,
 }
 
+impl Queued {
+    pub(crate) fn copy_to<'a>(&'a self, buffer: &'a ID3D12Resource) -> CopyRef<'a> {
+        CopyRef {
+            class: CopyClass::Heap,
+            to: buffer,
+            from: &self.buffer,
+            offset: self.offset,
+            at: self.at,
+            len: self.len,
+        }
+    }
+}
+
 /// Retain capacity for the usual submissions without saving a large one-off allocation.
 const MAX_REUSED_COPIES: usize = 4096;
 
@@ -1858,21 +1871,7 @@ pub(crate) fn send(host: &crate::host::Host, number: u64) {
     if crate::cardzones::times() {
         lie(&queued);
     }
-    // Borrow both destination (`&buffer`) and source (`&q.buffer`) via `CopyRef`
-    // so `copy_send_refs` performs zero per-copy COM AddRef/Release traffic.
-    let copies: Vec<CopyRef<'_>> = queued
-        .iter()
-        .map(|q| CopyRef {
-            class: CopyClass::Heap,
-            to: &buffer,
-            from: &q.buffer,
-            offset: q.offset,
-            at: q.at,
-            len: q.len,
-        })
-        .collect();
-    host.copy_send_refs(number, &copies);
-    drop(copies);
+    host.copy_send_indexed(number, queued.len(), |i| queued[i].copy_to(&buffer));
     // A buffer of its own is kept until this submission has finished (its
     // queue ran behind the copy); an arena's piece by its arena.
     for q in queued.drain(..) {

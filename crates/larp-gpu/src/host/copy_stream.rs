@@ -3,6 +3,40 @@
 /// Destination and source identity, byte offsets, length and accounting class.
 pub(super) type Info = (usize, usize, u64, u64, u64, usize);
 
+/// Cache only the planner's numeric fields. Keep room for ordinary batches
+/// across submissions and give a large one-off batch back on exit.
+pub(super) fn with_info<T>(n: usize, get: impl Fn(usize) -> Info, use_info: impl FnOnce(&[Info]) -> T) -> T {
+    const KEEP_COPIES: usize = 4096;
+    thread_local! {
+        static INFO: std::cell::RefCell<Vec<Info>> = const { std::cell::RefCell::new(Vec::new()) };
+    }
+    let mut info = INFO.take();
+    info.extend((0..n).map(get));
+    let result = use_info(&info);
+    if info.capacity() <= KEEP_COPIES {
+        info.clear();
+        INFO.set(info);
+    }
+    result
+}
+
+pub(super) enum BatchIndex {
+    Piece(usize),
+    Upload(usize),
+    Heap(usize),
+}
+
+/// The three drains keep their original submission order without copying their descriptors.
+pub(super) fn batch_index(index: usize, pieces: usize, uploads: usize) -> BatchIndex {
+    if index < pieces {
+        BatchIndex::Piece(index)
+    } else if index - pieces < uploads {
+        BatchIndex::Upload(index - pieces)
+    } else {
+        BatchIndex::Heap(index - pieces - uploads)
+    }
+}
+
 pub(super) enum Runs {
     Direct(usize),
     Indexed(Vec<Vec<usize>>),
@@ -126,6 +160,140 @@ fn send(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use super::super::{CopyRef, Spans, plan_copy_runs};
+
+    fn project_batch(index: usize, pieces: &[Info], uploads: &[Info], heap: &[Info]) -> Info {
+        match batch_index(index, pieces.len(), uploads.len()) {
+            BatchIndex::Piece(i) => pieces[i],
+            BatchIndex::Upload(i) => uploads[i],
+            BatchIndex::Heap(i) => heap[i],
+        }
+    }
+
+    fn sent_batches(count: usize, info: impl Fn(usize) -> Info + Copy) -> Vec<Vec<(usize, u64)>> {
+        let mut plan = prepare(count, info, || {
+            plan_copy_runs(count, true, |i| {
+                let item = info(i);
+                (item.0, item.2, item.4)
+            })
+        });
+        (0..plan.len())
+            .map(|k| {
+                let mut batch = Vec::new();
+                plan.emit(k, info, true, |index, len| batch.push((index, len)));
+                batch
+            })
+            .collect()
+    }
+
+    #[test]
+    fn borrowed_drains_match_materialized_copies_through_planning_and_emission() {
+        let pieces = [(1, 11, 0, 0, 12, 3), (1, 11, 12, 12, 8, 3)];
+        let uploads = [(2, 21, 0, 8, 16, 1), (2, 22, 0, 16, 16, 2)];
+        let heap = [(3, 31, 40, 0, 16, 0), (3, 32, 36, 4, 8, 0), (3, 31, 56, 16, 8, 0)];
+        for p in [&[][..], &pieces] {
+            for u in [&[][..], &uploads] {
+                for h in [&[][..], &heap] {
+                    let materialized = [p, u, h].concat();
+                    let project = |i| project_batch(i, p, u, h);
+                    for (index, item) in materialized.iter().enumerate() {
+                        assert_eq!(project(index), *item);
+                    }
+                    let lookups = std::cell::Cell::new(0);
+                    let get = |i| {
+                        lookups.set(lookups.get() + 1);
+                        project(i)
+                    };
+                    with_info(materialized.len(), get, |keys| {
+                        assert_eq!(keys, materialized.as_slice());
+                        assert_eq!(
+                            sent_batches(keys.len(), |i| keys[i]),
+                            sent_batches(materialized.len(), |i| materialized[i]),
+                        );
+                    });
+                    assert_eq!(lookups.get(), materialized.len());
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn copy_span_append_and_out_of_order_merging_match_byte_coverage() {
+        let mut spans = Spans::default();
+        let mut scratch = Vec::new();
+        let mut bytes = [false; 64];
+        let ranges = [(4, 8), (16, 20), (20, 24), (22, 28), (4, 7), (8, 16), (1, 2), (2, 32), (63, 64)];
+        for (start, end) in ranges {
+            spans.add(start, end, &mut scratch);
+            bytes[start as usize..end as usize].fill(true);
+            for a in 0..bytes.len() {
+                for b in a + 1..=bytes.len() {
+                    assert_eq!(spans.covers(a as u64, b as u64), bytes[a..b].iter().all(|&v| v));
+                    assert_eq!(spans.meets(a as u64, b as u64), bytes[a..b].iter().any(|&v| v));
+                }
+            }
+        }
+    }
+
+    #[test]
+    #[ignore = "optimized CPU-only copy planning comparison"]
+    fn benchmark_borrowed_copy_drains() {
+        use std::hint::black_box;
+        use std::time::{Duration, Instant};
+
+        let pieces: Vec<_> = (0..9).map(|i| (i + 10, 1, 0, 4096 * i as u64, 4096, 3)).collect();
+        let uploads: Vec<_> = (0..10).map(|i| (i + 20, 2, 0, 8192 * i as u64, 8192, 1)).collect();
+        let heap: Vec<_> = (0..790)
+            .map(|i| {
+                // Mostly disjoint destinations with short gaps and some
+                // duplicate/partly overlapping writes, across two arenas.
+                let at = if i % 11 == 0 && i > 0 { (i - 1) * 224 + (i % 2) * 32 } else { i * 224 };
+                (100, 40 + (i / 430) as usize, at, i * 160, 160, 0)
+            })
+            .collect();
+        let build = || [pieces.as_slice(), uploads.as_slice(), heap.as_slice()].concat();
+        let n = pieces.len() + uploads.len() + heap.len();
+        let borrowed = |i| project_batch(i, &pieces, &uploads, &heap);
+        let flat = build();
+        assert_eq!(sent_batches(n, borrowed), sent_batches(n, |i| flat[i]));
+
+        let one = |materialize: bool| {
+            let start = Instant::now();
+            for _ in 0..500 {
+                if materialize {
+                    let flat = black_box(build());
+                    for (index, _) in sent_batches(flat.len(), |i| flat[i]).into_iter().flatten() {
+                        black_box(flat[index]);
+                    }
+                } else {
+                    with_info(black_box(n), borrowed, |info| {
+                        for (index, _) in sent_batches(info.len(), |i| info[i]).into_iter().flatten() {
+                            black_box(borrowed(index));
+                        }
+                    });
+                }
+            }
+            start.elapsed()
+        };
+        let mut before = [Duration::ZERO; 5];
+        let mut after = [Duration::ZERO; 5];
+        for k in 0..before.len() {
+            if k % 2 == 0 {
+                before[k] = one(true);
+                after[k] = one(false);
+            } else {
+                after[k] = one(false);
+                before[k] = one(true);
+            }
+        }
+        before.sort_unstable();
+        after.sort_unstable();
+        eprintln!(
+            "{n} copies/batch, {} bytes of reusable numeric keys; 500 batches: {:?} materialized, {:?} reused",
+            n * std::mem::size_of::<CopyRef<'_>>(), before[2], after[2]
+        );
+    }
+
     fn sequence(v: &[Info], fast: bool, batch: bool) -> Vec<Vec<(usize, u64)>> {
         let fallback = || super::super::plan_copy_runs(v.len(), fast && batch, |i| (v[i].0, v[i].2, v[i].4));
         if !fast {

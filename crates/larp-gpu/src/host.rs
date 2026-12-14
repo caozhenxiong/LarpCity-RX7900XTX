@@ -588,6 +588,12 @@ pub(crate) struct CopyRef<'a> {
     pub(crate) len: u64,
 }
 
+impl<'a> From<&'a CopyUp> for CopyRef<'a> {
+    fn from(copy: &'a CopyUp) -> Self {
+        Self { class: copy.class, to: &copy.to, from: &copy.from, offset: copy.offset, at: copy.at, len: copy.len }
+    }
+}
+
 #[derive(Default)]
 struct Spans(std::collections::BTreeMap<u64, u64>);
 
@@ -603,6 +609,24 @@ impl Spans {
     }
 
     fn add(&mut self, mut from: u64, mut to: u64, scratch: &mut Vec<u64>) {
+        // An append can only join the rightmost span. Update it in place
+        // or insert a disjoint span without collecting and removing keys.
+        let append = match self.0.last_entry() {
+            Some(mut last) if *last.key() <= from => {
+                let end = last.get_mut();
+                if *end >= from {
+                    *end = (*end).max(to);
+                    return;
+                }
+                true
+            }
+            None => true,
+            _ => false,
+        };
+        if append {
+            self.0.insert(from, to);
+            return;
+        }
         if let Some((&a, &b)) = self.0.range(..=from).next_back()
             && b >= from
         {
@@ -621,20 +645,6 @@ impl Spans {
 }
 
 mod copy_stream;
-
-/// The copies `copies` in the order they were taken, as the copy
-/// queue's runs. A single conflict-free run can be preordered when the
-/// emitter will sort it anyway. The same bytes are the
-/// same offsets of the same buffer (the destinations are buffers of their
-/// own: no two alias). A copy all of whose bytes later copies write is left
-/// out (those hold later bytes); a copy that writes a byte an earlier copy
-/// of the run writes begins the next run, which the queue runs after it.
-fn copy_runs(copies: &[CopyRef<'_>], batch: bool) -> Vec<Vec<usize>> {
-    plan_copy_runs(copies.len(), batch, |i| {
-        let c = &copies[i];
-        (c.to.as_raw() as usize, c.at, c.len)
-    })
-}
 
 #[derive(Default)]
 struct GenSpans {
@@ -674,6 +684,10 @@ fn copy_runs_core(n: usize, get: impl Fn(usize) -> (usize, u64, u64)) -> Vec<Vec
     plan_copy_runs(n, false, get)
 }
 
+/// Plans copies in the order they were taken. Destination resources are
+/// distinct and do not alias. A copy fully covered by later writes is left
+/// out, and an overlapping write starts a new run after the current one.
+/// A conflict-free run may be preordered when its emitter sorts it anyway.
 fn plan_copy_runs(n: usize, batch: bool, get: impl Fn(usize) -> (usize, u64, u64)) -> Vec<Vec<usize>> {
     if n == 0 {
         return Vec::new();
@@ -8292,7 +8306,7 @@ impl Host {
     /// orders a CPU write into it against that.
     /// Unified path (`LARP_OPT_COPY_BATCH`): drains disjoint `pieces_send`,
     /// `small_send` (non-readback), and `heapfeed` copies into a single
-    /// `copy_send_refs` submission with zero per-copy COM clones and batched retirement.
+    /// copy submission borrowing all three queues, with batched retirement.
     fn small_and_heap_send(&self, number: u64) {
         let _zone = larp_tracy::zone!("small_and_heap_send");
         let pieces = crate::pieces::take();
@@ -8315,41 +8329,27 @@ impl Host {
                 crate::sparse::send(self);
                 self.copies_behind_tiles();
             }
-            let mut copies: Vec<CopyRef<'_>> = Vec::with_capacity(total);
-            for c in &pieces {
-                copies.push(CopyRef {
-                    class: c.class,
-                    to: &c.to,
-                    from: &c.from,
-                    offset: c.offset,
-                    at: c.at,
-                    len: c.len,
-                });
-            }
-            for send in &up {
-                copies.push(CopyRef {
-                    class: if send.copy.uploaded() { CopyClass::Object } else { CopyClass::Taken },
-                    to: &send.copy.buffer,
-                    from: &send.upload,
-                    offset: send.offset,
-                    at: 0,
-                    len: send.len,
-                });
-            }
-            if let Some((ref queued, ref buffer)) = heap {
-                for q in queued {
-                    copies.push(CopyRef {
-                        class: CopyClass::Heap,
-                        to: buffer,
-                        from: &q.buffer,
-                        offset: q.offset,
-                        at: q.at,
-                        len: q.len,
-                    });
+            self.copy_send_indexed(number, total, |i| {
+                use copy_stream::BatchIndex;
+                match copy_stream::batch_index(i, pieces.len(), up.len()) {
+                    BatchIndex::Piece(i) => CopyRef::from(&pieces[i]),
+                    BatchIndex::Upload(i) => {
+                        let send = &up[i];
+                        CopyRef {
+                            class: if send.copy.uploaded() { CopyClass::Object } else { CopyClass::Taken },
+                            to: &send.copy.buffer,
+                            from: &send.upload,
+                            offset: send.offset,
+                            at: 0,
+                            len: send.len,
+                        }
+                    }
+                    BatchIndex::Heap(i) => {
+                        let (queued, buffer) = heap.as_ref().expect("the index is within the heap uploads");
+                        queued[i].copy_to(buffer)
+                    }
                 }
-            }
-            self.copy_send_refs(number, &copies);
-            drop(copies);
+            });
             if !pieces.is_empty() {
                 crate::pieces::sent(&pieces);
             }
@@ -8538,7 +8538,7 @@ impl Host {
 
     /// Ahead of submission `number`'s lists, under the submission lock:
     /// `copies` go to the copy queue in the order given, which is the order
-    /// their bytes were taken ([`copy_runs`]: a copy all of whose bytes
+    /// their bytes were taken ([`plan_copy_runs`]: a copy all of whose bytes
     /// later ones write is left out; each run is a list of its own and an
     /// `ExecuteCommandLists` call of its own, in order, its copies writing no
     /// byte another copy of the run writes; a byte two runs write is written
@@ -8553,39 +8553,39 @@ impl Host {
         if copies.is_empty() {
             return;
         }
-        let refs: Vec<CopyRef<'_>> = copies
-            .iter()
-            .map(|c| CopyRef {
-                class: c.class,
-                to: &c.to,
-                from: &c.from,
-                offset: c.offset,
-                at: c.at,
-                len: c.len,
-            })
-            .collect();
-        self.copy_send_refs(number, &refs);
+        self.copy_send_indexed(number, copies.len(), |i| CopyRef::from(&copies[i]));
     }
 
-    pub(crate) fn copy_send_refs(&self, number: u64, copies: &[CopyRef<'_>]) {
+    /// As [`Host::copy_send`] but borrows each descriptor from the drain that owns it.
+    pub(crate) fn copy_send_indexed<'a>(&self, number: u64, count: usize, copy: impl Fn(usize) -> CopyRef<'a>) {
         let _zone = larp_tracy::zone!("copy_send");
-        crate::record_stats::requested(copies.len());
-        if copies.is_empty() {
+        crate::record_stats::requested(count);
+        if count == 0 {
             return;
         }
-        let opt = crate::perf_flags::opt_copy_batch();
-        let info = |i: usize| {
-            let c = &copies[i];
+        let key = |i: usize| {
+            let c = copy(i);
             (c.to.as_raw() as usize, c.from.as_raw() as usize, c.at, c.offset, c.len, c.class as usize)
         };
-        let mut runs = copy_stream::prepare(copies.len(), info, || copy_runs(copies, opt));
+        copy_stream::with_info(count, key, |info| self.copy_send_prepared(number, info, &copy));
+    }
+
+    fn copy_send_prepared<'a>(&self, number: u64, keys: &[copy_stream::Info], copy: impl Fn(usize) -> CopyRef<'a>) {
+        let opt = crate::perf_flags::opt_copy_batch();
+        let info = |i: usize| keys[i];
+        let mut runs = copy_stream::prepare(keys.len(), info, || {
+            plan_copy_runs(keys.len(), opt, |i| {
+                let c = keys[i];
+                (c.0, c.2, c.4)
+            })
+        });
         let count = runs.len();
         if count == 0 {
             return;
         }
         let mut emit_run = |list: &ID3D12GraphicsCommandList, k: usize, local: &mut [u64; 2 * COPY_CLASSES]| {
             runs.emit(k, info, opt, |i, len| {
-                let c = &copies[i];
+                let c = copy(i);
                 // SAFETY: the list is open and the caller keeps both buffers alive.
                 // Emission joins only contiguous ranges in the same pair of buffers.
                 unsafe { list.CopyBufferRegion(c.to, c.at, c.from, c.offset, len) };
@@ -15018,9 +15018,9 @@ impl Meter {
     /// one time to the next.
     fn intervals_line(&mut self) {
         let mut times = std::mem::take(&mut self.intervals);
-        if crate::cardzones::opt04::requested() {
+        if crate::cardzones::sample::requested() {
             // The existing samples, in order. No per-frame I/O or new timer.
-            tracing::info!("Opt04 present_us {times:?}");
+            tracing::info!("Opt05 present_us {times:?}");
         }
         if times.len() >= 2 {
             let mut steps: Vec<u32> = times.windows(2).map(|w| w[0].abs_diff(w[1])).collect();
@@ -15373,7 +15373,7 @@ impl Meter {
             }
             crate::reflex::line();
             crate::cardzones::report();
-            crate::cardzones::opt04::after_report(draws, line_frames);
+            crate::cardzones::sample::after_report(draws, line_frames);
             crate::shadow::memory_line();
             crate::descriptor::fill_line();
             if let Some(report) = ON_EVERY_REPORT.get() {

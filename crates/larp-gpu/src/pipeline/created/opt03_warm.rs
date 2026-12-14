@@ -50,9 +50,30 @@ fn warm_opt03_catalog() {
         jobs.len(),
         pixels.len()
     );
+    // Opt05: compare two conversions of the exact same catalog without
+    // persisting blobs or moving any entries across translator identities.
+    let report = std::env::var_os("RX_SHADER_REPORT");
+    let baseline = std::env::var_os("RX_SHADER_BASELINE").map(|file| {
+        let mut entries = std::collections::HashMap::new();
+        for row in std::fs::read_to_string(file).unwrap().lines().skip(1) {
+            let fields: Vec<_> = row.split(',').collect();
+            assert_eq!(fields.len(), 5);
+            entries.insert(
+                fields[0].to_owned(),
+                (fields[3].to_owned(), fields[4].to_owned()),
+            );
+        }
+        entries
+    });
+    let rows = std::sync::Mutex::new(Vec::new());
+    let checked = AtomicUsize::new(0);
     std::thread::scope(|scope| {
         for _ in 0..8 {
             scope.spawn(|| {
+                use larp_shader::emit::validator::Validator;
+                let mut validator = baseline
+                    .as_ref()
+                    .map(|_| Validator::load(Validator::default_path().as_deref()).unwrap());
                 loop {
                     let i = next.fetch_add(1, Ordering::Relaxed);
                     let Some(&(hash, container, quad)) = jobs.get(i) else {
@@ -68,7 +89,32 @@ fn warm_opt03_catalog() {
                             unsupported.fetch_add(1, Ordering::Relaxed);
                             println!("not cached {hash:016x} quad={quad} {e}");
                         }
-                        Ok(s) => {
+                        Ok(mut s) => {
+                            if report.is_some() || baseline.is_some() {
+                                let id = format!("{hash:016x}-{}", u8::from(quad));
+                                let mut bytes = std::mem::take(&mut s.dxil);
+                                let code = blake3::hash(&bytes).to_hex().to_string();
+                                let interface = blake3::hash(format!("{s:?}").as_bytes())
+                                    .to_hex()
+                                    .to_string();
+                                if let Some(old) = &baseline {
+                                    let (old_code, old_interface) = &old[&id];
+                                    assert_eq!(old_interface, &interface, "binding change {id}");
+                                    if old_code != &code {
+                                        validator
+                                            .as_mut()
+                                            .unwrap()
+                                            .validate(&mut bytes)
+                                            .unwrap_or_else(|e| panic!("DXIL {id}: {e}"));
+                                        checked.fetch_add(1, Ordering::Relaxed);
+                                    }
+                                }
+                                rows.lock().unwrap().push(format!(
+                                    "{id},{:?},{},{code},{interface}",
+                                    s.stage,
+                                    bytes.len()
+                                ));
+                            }
                             if !quad
                                 && s.stage == larp_shader::HwStage::Cs
                                 && !s.half_views.is_empty()
@@ -89,6 +135,20 @@ fn warm_opt03_catalog() {
             });
         }
     });
+    let mut rows = rows.into_inner().unwrap();
+    if let Some(old) = &baseline {
+        assert_eq!(old.len(), rows.len());
+        println!(
+            "Matched {} interfaces, validated {} changed DXIL containers",
+            rows.len(),
+            checked.load(Ordering::Relaxed)
+        );
+    }
+    if let Some(path) = report {
+        rows.sort_unstable();
+        let output = format!("id,stage,bytes,dxil,interface\n{}\n", rows.join("\n"));
+        std::fs::write(path, output).unwrap();
+    }
     let (hits, misses) = shader_cache::counts();
     let errors = unsupported.load(Ordering::Relaxed);
     println!(

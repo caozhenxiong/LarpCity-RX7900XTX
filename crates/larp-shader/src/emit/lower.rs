@@ -5517,8 +5517,10 @@ impl<'a> Lower<'a> {
     fn f16_bits(&mut self, f: V, rtz: bool) -> V {
         let c = self.cur;
         let x = self.as_int(f);
-        if !rtz && super::bitcode::opt03::enabled() {
-            return self.s.m.opt03_half(c, x);
+        // Opt05: this conversion depends only on RNE and the AMD host
+        // profile. Keep the Opt03 program list for its separate graph pass.
+        if !rtz && super::bitcode::opt03::opt03_device() {
+            return self.s.m.opt05_half(c, x);
         }
         let k = |l: &mut Self, v: u32| l.s.m.i32(v);
         let (k13, k16, k31) = (k(self, 13), k(self, 16), k(self, 31));

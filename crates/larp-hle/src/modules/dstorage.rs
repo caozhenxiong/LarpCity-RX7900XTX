@@ -35,6 +35,7 @@ use larp_formats::bcpack::{self, Tables};
 use larp_gpu::mips::Destination;
 
 mod destinations;
+mod scratch;
 mod stats;
 mod store;
 
@@ -509,9 +510,10 @@ struct Lane {
     /// entries not written, reads running, and failures not yet reported.
     reads: VecDeque<(u64, QueuedRequest, Stamp, Option<Destination>)>,
     statuses: VecDeque<(u64, Status)>,
-    /// Reads running, each with its destination range if it names an
-    /// address ([`Request::address_destination`]).
-    running: BTreeMap<u64, Option<(usize, usize)>>,
+    /// Running sequences in start order, bounded by the worker count.
+    /// Their destination ranges already live in the requests held by the
+    /// workers. Keep the allocation when a lane drains between submissions.
+    running: Vec<u64>,
     failures: BTreeMap<u64, HRESULT>,
     closed: bool,
 }
@@ -665,6 +667,7 @@ fn work(scheduler: &'static Scheduler) {
         );
     }
     let mut lanes = scheduler.lock();
+    let mut scratch = scratch::Scratch::default();
     loop {
         let Some(mut job) = lanes.start() else {
             lanes = scheduler.work.wait(lanes).unwrap_or_else(|e| e.into_inner());
@@ -672,7 +675,7 @@ fn work(scheduler: &'static Scheduler) {
         };
         drop(lanes);
         stats::started(job.queued);
-        let result = execute(&job.request, job.into.as_ref());
+        let result = execute(&job.request, job.into.as_ref(), &mut scratch);
         // Release source staging budget before synchronous mip landing so another
         // queued read can enter staging without waiting on GPU upload scheduling.
         if matches!(job.into, Some(Destination::Buffer(_))) && job.staging > 0 {
@@ -783,7 +786,8 @@ impl Lanes {
         let class = lane.class;
         let (seq, request, queued, into) = lane.reads.pop_front()?;
         let staging = staging_bytes(&request);
-        lane.running.insert(seq, request.address_destination());
+        debug_assert!(lane.running.last().is_none_or(|&running| running < seq));
+        lane.running.push(seq);
         self.staged += staging;
         let size = u64::from(request.destination_size.max(request.source_size)).max(1);
         self.now = self.clock[class];
@@ -807,7 +811,10 @@ impl Lanes {
     fn finish(&mut self, job: &Job, result: Result<(), HRESULT>) {
         self.staged -= job.staging;
         if let Some(lane) = self.lanes.get_mut(&job.lane) {
-            if let Some(dest) = lane.running.remove(&job.seq) { self.destinations.remove(dest); }
+            if let Ok(at) = lane.running.binary_search(&job.seq) {
+                lane.running.remove(at);
+                self.destinations.remove(job.request.address_destination());
+            }
             if let Err(hr) = result {
                 lane.failures.insert(job.seq, hr);
             }
@@ -862,7 +869,7 @@ impl Lane {
             unsubmitted: Vec::new(),
             reads: VecDeque::new(),
             statuses: VecDeque::new(),
-            running: BTreeMap::new(),
+            running: Vec::new(),
             failures: BTreeMap::new(),
             closed: false,
         }
@@ -877,7 +884,7 @@ impl Lane {
     fn flush(&mut self) {
         while let Some(&(seq, _)) = self.statuses.front() {
             let waiting = self.reads.front().map(|r| r.0);
-            if waiting.into_iter().chain(self.running.first_key_value().map(|r| *r.0)).any(|s| s < seq) {
+            if waiting.into_iter().chain(self.running.first().copied()).any(|s| s < seq) {
                 return;
             }
             let Some((_, status)) = self.statuses.pop_front() else {
@@ -1245,7 +1252,7 @@ fn fail(request: &Request, hr: HRESULT, why: &str) -> HRESULT {
 
 /// Reads, inflates and/or unpacks, and writes one request; how it was
 /// served.
-fn execute(request: &Request, into: Option<&Destination>) -> Result<Served, HRESULT> {
+fn execute(request: &Request, into: Option<&Destination>, scratch: &mut scratch::Scratch) -> Result<Served, HRESULT> {
     let _zone = larp_tracy::zone!("dstorage: request", "{} B", request.destination_size);
     let options = request.options;
     let fail = |hr: HRESULT, why: &str| fail(request, hr, why);
@@ -1289,9 +1296,7 @@ fn execute(request: &Request, into: Option<&Destination>) -> Result<Served, HRES
         // Opening title pages before file I/O leaves them exposed throughout
         // the disk wait, and reports a write even if no bytes could be read.
         let bytes = if options & MEMORY_SOURCE == 0 {
-            let mut data = vec![0; size];
-            read_into(request, &mut data).map_err(|hr| fail(hr, "reading the plain source"))?;
-            Some(data)
+            Some(read_source(request, &mut scratch.source).map_err(|hr| fail(hr, "reading the plain source"))?)
         } else { None };
         return stats::timed(Phase::Write, || {
             into_destination(request, into, size, |out| {
@@ -1312,7 +1317,7 @@ fn execute(request: &Request, into: Option<&Destination>) -> Result<Served, HRES
         let bytes = stored.bytes();
         if store::check() {
             let mut decoded = vec![0; size];
-            let n = unpacked_source(request, bc)
+            let n = unpacked_source(request, bc, scratch)
                 .and_then(|source| unpack(request, bc, tables, &source, &mut decoded))
                 .ok();
             wanted.checked(request, bytes, n.map(|n| &decoded[..n]));
@@ -1326,7 +1331,7 @@ fn execute(request: &Request, into: Option<&Destination>) -> Result<Served, HRES
         })?;
         return Ok(Served::Stored);
     }
-    let source = unpacked_source(request, bc)?;
+    let source = unpacked_source(request, bc, scratch)?;
     let mut kept = None;
     stats::timed(Phase::Write, || {
         into_destination(request, into, size, |out| {
@@ -1364,13 +1369,12 @@ fn file_id(request: &Request) -> Option<&store::FileId> {
 
 /// A compressed request's source as the last stage takes it: read, and
 /// with zlib before BCPack (the console's order) inflated.
-fn unpacked_source(request: &Request, bc: u8) -> Result<Cow<'static, [u8]>, HRESULT> {
-    let source = read_source(request).map_err(|hr| fail(request, hr, "reading the source"))?;
+fn unpacked_source<'a>(request: &'a Request, bc: u8, scratch: &'a mut scratch::Scratch) -> Result<Cow<'a, [u8]>, HRESULT> {
+    let source = read_source(request, &mut scratch.source).map_err(|hr| fail(request, hr, "reading the source"))?;
     if bc != 0 && request.options & ZLIB != 0 {
-        let mut packed = vec![0; request.intermediate_size as usize];
-        let n = inflate(&source, &mut packed).map_err(|hr| fail(request, hr, "zlib"))?;
-        packed.truncate(n);
-        return Ok(Cow::Owned(packed));
+        let mut packed = scratch::Buffer::new(&mut scratch.inflated, request.intermediate_size as usize);
+        let n = inflate(&source, packed.bytes()).map_err(|hr| fail(request, hr, "zlib"))?;
+        return Ok(packed.filled(n));
     }
     Ok(source)
 }
@@ -1463,7 +1467,7 @@ fn load_bcpack_tables() -> Result<Tables, String> {
 
 /// A compressed request's source: borrowed from memory, or read from the
 /// file.
-fn read_source(request: &Request) -> Result<Cow<'static, [u8]>, HRESULT> {
+fn read_source<'a>(request: &'a Request, scratch: &'a mut Vec<u8>) -> Result<Cow<'a, [u8]>, HRESULT> {
     let _zone = larp_tracy::zone!("dstorage: read the source");
     let size = request.source_size as usize;
     if request.options & MEMORY_SOURCE != 0 {
@@ -1471,9 +1475,9 @@ fn read_source(request: &Request) -> Result<Cow<'static, [u8]>, HRESULT> {
         let bytes = unsafe { std::slice::from_raw_parts(request.source.cast(), size) };
         return Ok(Cow::Borrowed(bytes));
     }
-    let mut bytes = vec![0; size];
-    read_into(request, &mut bytes)?;
-    Ok(Cow::Owned(bytes))
+    let mut bytes = scratch::Buffer::new(scratch, size);
+    read_into(request, bytes.bytes())?;
+    Ok(bytes.filled(size))
 }
 
 /// Fills `out` (the source size) from the request's file or memory.
@@ -1625,6 +1629,58 @@ mod queue_tests {
         assert_eq!(size(ZLIB), 8 << 20);
         assert_eq!(size(ZLIB | 2), STAGING);
         assert_eq!(size(MEMORY_SOURCE | ZLIB | 2), 24 << 20);
+    }
+
+    #[test]
+    fn worker_staging_reuses_file_bytes_without_publishing_a_failed_partial_read() {
+        let path = std::env::temp_dir().join(format!("larp-dstorage-staging-{}", std::process::id()));
+        let source: Vec<u8> = (0..64).collect();
+        std::fs::write(&path, &source).unwrap();
+        let state = File::new(std::fs::File::open(&path).unwrap(), None, None);
+        let file = Instance::create(Object::new("dstorage file", &FILE_VTABLE), state);
+        let mut scratch = scratch::Scratch::default();
+        let mut destination = [200u8; 16];
+        let mut req = Request {
+            source: file.cast_const(),
+            destination: destination.as_mut_ptr().cast(),
+            offset: 8,
+            ..test_req(16, 0)
+        };
+        assert!(matches!(execute(&req, Some(&Destination::Title), &mut scratch), Ok(Served::Plain)));
+        assert_eq!(destination, source[8..24]);
+        let address = scratch.source.as_ptr();
+
+        req.offset = 60;
+        assert!(matches!(execute(&req, Some(&Destination::Title), &mut scratch), Err(END_OF_FILE)));
+        assert_eq!(destination, source[8..24]);
+        req.offset = 40;
+        req.source_size = 5;
+        assert!(matches!(execute(&req, Some(&Destination::Title), &mut scratch), Ok(Served::Plain)));
+        assert_eq!(destination[..5], source[40..45]);
+        assert_eq!(destination[5..], source[13..24]);
+        assert_eq!(scratch.source.as_ptr(), address);
+        release::<File>(file.cast());
+        std::fs::remove_file(path).unwrap();
+    }
+
+    #[test]
+    fn worker_staging_zlib_exposes_only_the_current_inflated_prefix() {
+        // zlib streams for "short first stream" and "small" respectively.
+        let longer: [u8; 26] = [120, 156, 43, 206, 200, 47, 42, 81, 72, 203, 44, 42, 46, 81, 40, 46, 41, 74, 77, 204, 5, 0, 68, 12, 7, 37];
+        let shorter: [u8; 13] = [120, 156, 43, 206, 77, 204, 201, 1, 0, 6, 95, 2, 26];
+        let mut scratch = scratch::Scratch::default();
+        let mut req = Request {
+            source: longer.as_ptr().cast(),
+            intermediate_size: 64,
+            ..test_req(longer.len() as u32, MEMORY_SOURCE | ZLIB | 2)
+        };
+        assert_eq!(&*unpacked_source(&req, 1, &mut scratch).unwrap(), b"short first stream");
+        let address = scratch.inflated.as_ptr();
+        req.source = shorter.as_ptr().cast();
+        req.source_size = shorter.len() as u32;
+        assert_eq!(&*unpacked_source(&req, 1, &mut scratch).unwrap(), b"small");
+        assert_eq!(scratch.inflated.as_ptr(), address);
+        assert!(scratch.source.is_empty(), "memory source was not staged");
     }
 
     /// Workers reading one file at once each read through a handle of
@@ -1909,6 +1965,7 @@ mod queue_tests {
             assert_eq!(unsafe { &*array }.refs.load(Ordering::Acquire), 1);
             assert!(lanes.lanes[&1].statuses.is_empty());
             assert!(lanes.lanes[&1].running.is_empty());
+            assert!(lanes.lanes[&1].running.capacity() >= 2);
         }
         release(array);
     }

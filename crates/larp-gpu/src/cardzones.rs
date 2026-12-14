@@ -95,7 +95,7 @@
 //! close in [`PROBE_EVERY`] reads its timestamps back twice with a
 //! timestamp between, and the report scales what the first took.
 
-pub(crate) mod opt04;
+pub(crate) mod sample;
 
 use crate::host::HostList;
 use std::borrow::Cow;
@@ -127,10 +127,10 @@ pub(crate) const AFTER_UPSCALER: &str = "the title's work behind its upscaler di
 /// stores `"0 "`, which is off).
 pub(crate) fn times() -> bool {
     static ON: OnceLock<bool> = OnceLock::new();
-    *ON.get_or_init(|| !opt04::selected() && larp_core::switch::on("LARP_CARD_TIMES"))
+    *ON.get_or_init(|| !sample::selected() && larp_core::switch::on("LARP_CARD_TIMES"))
 }
 
-/// Continuous recording. Opt04 takes a short sample on title lists only.
+/// Continuous recording. Opt05 takes a short sample on title lists only.
 #[inline(always)]
 fn on() -> bool {
     larp_tracy::ON || times()
@@ -288,7 +288,7 @@ fn stamps(count: u32) -> Option<Stamps> {
 /// phase of the title's.
 #[inline(always)]
 pub(crate) fn mark(list: &HostList, what: u64, name: impl FnOnce() -> Cow<'static, str>) {
-    if !on() && !opt04::active() {
+    if !on() && !sample::active() {
         return;
     }
     let scope = SCOPE.get();
@@ -315,7 +315,7 @@ fn marked(
     zones.key.store(key, Ordering::Relaxed);
     let mut m = zones.marks();
     if m.marks.is_empty() {
-        m.on = times() || opt04::active() || larp_tracy::connected();
+        m.on = times() || sample::active() || larp_tracy::connected();
         if m.on && m.stamps.is_none() {
             m.stamps = stamps(limit() as u32 + 2);
             m.on = m.stamps.is_some();
@@ -740,7 +740,7 @@ fn row(queue: usize) -> Option<&'static larp_tracy::CardRow> {
 /// ran them: the list's zones, to the profiler. `sent`: how the list's
 /// submission was sent ([`sent_at`]).
 pub(crate) fn landed(queue: usize, list: &HostList, sent: Sending) {
-    if !on() && !opt04::active() {
+    if !on() && !sample::active() {
         return;
     }
     landed_on(queue, &list.zones, sent);
@@ -755,8 +755,8 @@ fn landed_on(queue: usize, zones: &OnList, sent: Sending) {
     // SAFETY: the mapped buffer the list's run copied `closed` timestamps
     // into; the run is over.
     let t = unsafe { std::slice::from_raw_parts(stamps.at, m.closed + usize::from(m.probed)) };
-    if opt04::active() {
-        let n = opt04::complete_zones(m.marks.len(), limit());
+    if sample::active() {
+        let n = sample::complete_zones(m.marks.len(), limit());
         sum(queue, &m.marks[..n], t);
         return;
     }
@@ -1160,7 +1160,7 @@ pub(crate) fn program(stage: &str, hash: &str) -> Cow<'static, str> {
             .collect()
     });
     match names.get(hash) {
-        Some(name) if times() || opt04::active() => Cow::Owned(format!("{name} [{stage} {hash}]")),
+        Some(name) if times() || sample::active() => Cow::Owned(format!("{name} [{stage} {hash}]")),
         Some(name) => Cow::Owned(name.clone()),
         None => Cow::Owned(format!("{stage} {hash}")),
     }

@@ -3595,9 +3595,9 @@ impl State {
         }
         if compute || crate::cardzones::draws_by_pipeline() {
             crate::cardzones::mark(list, p.pso.as_raw() as u64, || crate::cardzones::pipeline(p));
-        } else if crate::cardzones::opt04::active() {
+        } else if crate::cardzones::sample::active() {
             // End a compute zone without timing separate graphics pipelines.
-            crate::cardzones::own(list, "Opt04 graphics");
+            crate::cardzones::own(list, "Opt05 graphics");
         } else {
             crate::cardzones::mark(list, self.targets_key | 2, || self.targets_name());
         }
