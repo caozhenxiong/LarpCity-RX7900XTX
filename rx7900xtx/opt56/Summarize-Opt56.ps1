@@ -9,7 +9,7 @@ $ErrorActionPreference = 'Stop'
 if ($Recover) {
     if (Get-Process -Name larp,larp-base -ErrorAction SilentlyContinue) { throw 'Stop the title before recovery.' }
     $logs = Join-Path (Split-Path -Parent $PSScriptRoot) 'logs'
-    $edition = if (Test-Path -LiteralPath (Join-Path $PSScriptRoot 'report60.py')) { 'Opt60' } else { 'Opt56' }
+    $edition = if (Test-Path -LiteralPath (Join-Path $PSScriptRoot 'report67.py')) { 'Opt67' } elseif (Test-Path -LiteralPath (Join-Path $PSScriptRoot 'report60.py')) { 'Opt60' } else { 'Opt56' }
     $latest = Get-ChildItem -LiteralPath $logs -Filter "play-$edition*.log" -File |
         Where-Object { $_.Name -notmatch '-recovered-' } | Sort-Object LastWriteTime -Descending | Select-Object -First 1
     if (!$latest) { throw 'No session log.' }
@@ -87,7 +87,10 @@ if (!$policy -or $policy.enabled -ne $meta.opt55 -or $policy.supported -ne 'true
     $baseMask -ne $meta.opt47 -or $policy.cache_mb -ne $meta.cache_mib -or $policy.diagnostic -ne 'false') {
     Write-Warning 'Missing or different effective device policy. Benchmark omitted.'; return
 }
-if ($meta.edition -eq '60') {
+if ($meta.edition -eq '67' -and (Select-String -LiteralPath "$Stem.log" -Pattern '0x8007000E|did not finish suspending|Opt61 lifecycle phase=timeout|\sERROR\s' -Quiet)) {
+    Write-Warning 'Session errors or incomplete shutdown. See Opt67 report. No benchmark score.'; return
+}
+if ($meta.edition -in '60','67') {
     foreach ($key in @('prepare','mirror')) {
         $requested = if ($key -eq 'prepare') { $meta.mip59 } else { $meta.mirror59 }
         $policy60 = Select-String -LiteralPath "$Stem.log" -Pattern "\bOpt59 $key report=\d+ enabled=([01])\b"

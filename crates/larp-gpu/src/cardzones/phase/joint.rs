@@ -77,19 +77,19 @@ impl Calls {
 }
 
 #[derive(Default)]
-struct Time {
-    ticks: u64,
-    stretches: u64,
-    draws: u64,
-    dispatches: u64,
-    mesh: u64,
-    indirect: u64,
-    groups: u64,
+pub(super) struct Time {
+    pub(super) ticks: u64,
+    pub(super) stretches: u64,
+    pub(super) draws: u64,
+    pub(super) dispatches: u64,
+    pub(super) mesh: u64,
+    pub(super) indirect: u64,
+    pub(super) groups: u64,
     shape: Option<[u32; 3]>,
 }
 
 impl Time {
-    fn add(&mut self, ticks: u64, c: &Calls) {
+    pub(super) fn add(&mut self, ticks: u64, c: &Calls) {
         self.ticks += ticks;
         self.stretches += 1;
         self.draws += u64::from(c.draws);
@@ -153,7 +153,7 @@ impl Default for Joint {
     }
 }
 
-fn parse(program: &str) -> Option<(&'static str, u64)> {
+pub(super) fn parse(program: &str) -> Option<(&'static str, u64)> {
     let (kind, raw) = stage_key(program)?;
     let (stage, key) = raw.split_once(' ')?;
     let stage = match (kind, stage) {

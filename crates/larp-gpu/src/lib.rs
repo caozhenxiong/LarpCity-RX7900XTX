@@ -126,8 +126,11 @@ pub mod opt55;
 pub(crate) mod opt56;
 pub(crate) mod opt57;
 pub(crate) mod opt58;
+pub(crate) mod opt62;
+pub(crate) mod opt67;
 pub use opt56::flush_opt56;
 pub use opt57::flush_opt57;
+pub use texevents::opt59::{begin_opt61, drain_opt61, finish_opt61};
 mod staging;
 #[cfg(feature = "diagnostics")]
 mod nullviews;

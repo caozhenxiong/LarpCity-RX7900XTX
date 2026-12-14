@@ -175,6 +175,7 @@ pub fn version(library: ffx::Library) -> Option<String> {
 /// ([`crate::host::HostList::hold`]), let go once it has run: the runtime
 /// releases its resources at once.
 struct Runtime {
+    epoch67: u64,
     /// The runtime that made it.
     library: ffx::Library,
     /// One caller at a time (`crate::ffx::Api`).
@@ -196,6 +197,7 @@ impl Drop for Runtime {
             tracing::warn!(result, upscaler = self.library.name(), "upscaler: a FidelityFX context could not be destroyed");
         }
         DESTROYED.fetch_add(1, Relaxed);
+        crate::opt67::destroyed(self.epoch67, result == ffx::OK);
     }
 }
 
@@ -327,6 +329,8 @@ pub(crate) fn create(library: ffx::Library, desc: *const u8) -> (Context, u32) {
         return refused("the runtime refused it", result);
     }
     CREATED.fetch_add(1, Relaxed);
+    crate::cardzones::opt66_context(title.max_render, title.max_upscale);
+    let epoch67 = crate::opt67::created(title.max_render, title.max_upscale);
     let running = ffx::provider(library, &mut context);
     tracing::info!(
         flags = format_args!("{:#x}", create.flags),
@@ -344,7 +348,7 @@ pub(crate) fn create(library: ffx::Library, desc: *const u8) -> (Context, u32) {
         "{name}: the title's upscaler context made"
     );
     *RUNNING[library as usize].lock().unwrap_or_else(|e| e.into_inner()) = running;
-    (Context { runtime: Some(Arc::new(Runtime { library, context: Mutex::new(context) })) }, ffx::OK)
+    (Context { runtime: Some(Arc::new(Runtime { epoch67, library, context: Mutex::new(context) })) }, ffx::OK)
 }
 
 /// `ffxQuery` on an FSR context: the jitter phase count, jitter offset and

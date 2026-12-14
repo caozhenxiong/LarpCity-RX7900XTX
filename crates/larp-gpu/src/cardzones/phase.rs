@@ -8,6 +8,15 @@ use std::cell::Cell;
 use std::sync::OnceLock;
 
 mod joint;
+mod opt64;
+
+pub(crate) fn phases64() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| std::env::var("LARP_OPT64_PHASES").as_deref() == Ok("1"))
+        && crate::opt56::diagnose()
+        && crate::opt55::enabled(54)
+        && phases_requested()
+}
 pub(crate) use joint::Call;
 pub(super) use joint::{Calls, stage_key};
 
@@ -60,6 +69,7 @@ struct Row {
     count: u64,
     ticks: u64,
     work: WorkTicks,
+    programs: Option<Box<opt64::Programs>>,
 }
 
 fn token(label: &str) -> String {
@@ -109,12 +119,19 @@ impl Bins {
             self.previous = scope;
             let (id, label) = decode(scope);
             self.index = usize::from(id);
-            self.rows[self.index].label = label;
+            let current = &mut self.rows[self.index];
+            if current.label != label && phases64() {
+                current.programs = label.filter(|name| opt64::focus(&token(name))).map(|_| Box::default());
+            }
+            current.label = label;
         }
         let row = &mut self.rows[self.index];
         row.count += 1;
         row.ticks += ticks;
         row.work.record(program, ticks);
+        if let Some(programs) = &mut row.programs {
+            programs.add(program, ticks, calls);
+        }
         if let Some(joint) = &mut self.joint {
             joint.add(self.index as u8, program, ticks, calls);
         }
@@ -125,17 +142,20 @@ impl Bins {
         if let Some(joint) = self.joint {
             joint.emit(window, queue, scale);
         }
-        for (id, row) in self.rows.into_iter().enumerate() {
+        for (id, mut row) in self.rows.into_iter().enumerate() {
             if row.count == 0 {
                 continue;
             }
-            let w = row.work;
             let known = u8::from(row.label.is_some());
             let name = match row.label {
                 Some(label) => token(label),
                 None if id == 0 => "unattributed".to_owned(),
                 None => "unnamed".to_owned(),
             };
+            if let Some(programs) = row.programs.take() {
+                programs.emit(window, queue, id, &name, scale, &row);
+            }
+            let w = row.work;
             tracing::info!(
                 "Opt40 phase window={window} queue={queue} id={id} name={name} known={known} stretches={} total_ms={:.6} \
                  graphics_ms={:.6} compute_ms={:.6} upscale_ms={:.6} rt_build_ms={:.6} texture_ms={:.6} \

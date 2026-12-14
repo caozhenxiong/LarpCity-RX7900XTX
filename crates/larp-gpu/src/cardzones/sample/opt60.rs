@@ -1,6 +1,7 @@
 //! Opt60. Four short captures at report boundaries. Reserve the later two
 //! for missing coverage and for a sustained slowdown after warmup.
 use super::{ACTIVE, FULL, MAX_REPORTS, Step, capture, tag, timeline};
+use super::opt66;
 use std::sync::{OnceLock, atomic::Ordering::Relaxed};
 
 const BURST: u8 = 2;
@@ -62,6 +63,7 @@ pub(super) struct Sampler {
     last: Option<usize>,
     credits: [u8; 2],
     prev_slow_heavy: bool,
+    route: opt66::Route,
 }
 
 fn band(requests_s: f64) -> Option<usize> {
@@ -139,6 +141,21 @@ impl Sampler {
         (Step::Begin, reason)
     }
 
+    fn step66(&mut self, draws: f64, stream: Option<usize>, slow: bool) -> (Step, &'static str) {
+        // An armed burst must always reach the same drain, even if the context changed.
+        if self.left != 0 || self.cooldown > 0 || self.used + BURST > MAX_REPORTS {
+            return self.step(draws, stream, slow);
+        }
+        let valid = draws.is_finite() && draws >= 5000.;
+        self.valid = self.valid.saturating_add(u16::from(valid));
+        let (step, reason) = self.route.plan(self.valid, self.used / BURST,
+            draws, stream, self.credits);
+        if step == Step::Begin {
+            self.left = BURST;
+        }
+        (step, reason)
+    }
+
     fn credit(&mut self, stream: Option<usize>, heavy: bool, full: bool, enough: bool) -> bool {
         if let Some(b) = stream
             && heavy
@@ -161,7 +178,9 @@ impl Sampler {
         pairs: [u16; 3],
     ) {
         let pace = std::mem::take(&mut self.pace);
-        let aligned = pace.us > 0 && f64::from(pace.frames) == frames && !transition;
+        let mode = self.route.mode();
+        let aligned = pace.us > 0 && f64::from(pace.frames) == frames && !transition
+            && mode.as_ref().is_none_or(|m| m.target());
         let load = if aligned { draws.round_ties_even() } else { 0. };
         let rate = if aligned {
             requests as f64 * 1e6 / pace.us as f64
@@ -176,7 +195,11 @@ impl Sampler {
             _ => "unknown",
         };
         let slow = aligned && pace.slow();
-        let (step, reason) = self.step(load, stream, slow);
+        let (step, reason) = if mode.is_some() {
+            self.step66(load, stream, slow)
+        } else {
+            self.step(load, stream, slow)
+        };
         let mut window = 0;
         let mut full = false;
         let action = match step {
@@ -216,7 +239,23 @@ impl Sampler {
         };
         let paired = pairs.iter().all(|&n| n >= 3);
         let readback = crate::opt56::capture();
-        let credit = self.credit(stream, load >= 9000., full, paired || !readback);
+        let enough = if mode.is_some() { paired && readback } else { paired || !readback };
+        let credit = self.credit(stream, load >= 9000., full, enough);
+        if let Some(mode) = mode {
+            if credit && self.valid > opt66::LATE {
+                self.route.late[stream.unwrap()] += 1;
+            }
+            let [late_low, late_high] = self.route.late;
+            let [rw, rh] = mode.render;
+            let [ow, oh] = mode.output;
+            tracing::info!(
+                "Opt66 sampling report={report} window={window} epoch={} render={rw}x{rh} output={ow}x{oh} preset={} target={} \
+                 aligned={} step={action} reason={reason} band={name} heavy={} full={} paired={} credit={} used={} budget={MAX_REPORTS} \
+                 late_low={late_low} late_high={late_high}",
+                mode.epoch, mode.preset, u8::from(mode.target()), u8::from(aligned), u8::from(load >= 9000.),
+                u8::from(full), u8::from(paired), u8::from(credit), self.used
+            );
+        }
         let [low, high] = self.credits;
         let [pairs0, pairs1, pairs2] = pairs;
         tracing::info!(
@@ -315,6 +354,26 @@ mod tests {
                 assert_eq!(step, Step::Idle);
             }
         }
+        assert_eq!(p.used, MAX_REPORTS);
+    }
+
+    #[test]
+    fn opt66_spacing_caps_bursts_and_preserves_a_late_quiet_opportunity() {
+        let mut p = Sampler::default();
+        let mut active = Vec::new();
+        for n in 1..=130 {
+            let stream = Some(usize::from((10..=55).contains(&n)));
+            let step = p.step66(9800., stream, true).0;
+            if matches!(step, Step::Read | Step::Finish) {
+                active.push(n);
+                assert!(p.credit(stream, true, true, true));
+                if n > opt66::LATE {
+                    p.route.late[stream.unwrap()] += 1;
+                }
+            }
+        }
+        assert_eq!(active, [7, 8, 13, 14, 31, 32, 57, 58]);
+        assert_eq!(p.route.late, [2, 2]);
         assert_eq!(p.used, MAX_REPORTS);
     }
 

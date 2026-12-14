@@ -97,8 +97,10 @@
 
 pub mod latency;
 mod phase;
+pub(crate) use phase::phases64;
 pub use phase::{phase_id, phase_sampling, phases_requested};
 pub(crate) mod sample;
+pub(crate) use sample::opt66::context as opt66_context;
 
 use crate::host::HostList;
 use std::borrow::Cow;

@@ -3539,6 +3539,14 @@ fn buffers_mut() -> std::sync::RwLockWriteGuard<'static, Buffers> {
     map
 }
 
+/// An observed partial overlap at context rebuild may invalidate a kept
+/// lookup. Re-enter the existing notification path under its usual lock.
+/// Live lists retain their references. No ownership or bytes are changed.
+pub(crate) fn recheck67(start: u64, end: u64) {
+    let _map = buffers_mut();
+    crate::descriptor::stage::changed(start, end);
+}
+
 /// How often the table of title buffers was opened for a change
 /// ([`buffers_mut`]).
 static OPENED: AtomicU64 = AtomicU64::new(0);

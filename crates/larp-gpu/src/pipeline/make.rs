@@ -38,6 +38,7 @@ use std::sync::{Arc, Condvar, Mutex, OnceLock};
 use std::time::{Duration, Instant};
 
 pub(crate) mod prefetch;
+pub(super) mod opt65;
 
 use super::Shader;
 use super::host::{GraphicsState, HostPipeline};
@@ -174,6 +175,7 @@ impl Pending {
             done.notify_all();
             return;
         }
+        let opt65_began = opt65::begin(self);
         let host = || match &self.base {
             None => HostPipeline::new(&self.shaders, self.graphics.as_deref(), false),
             Some(base) => {
@@ -283,7 +285,7 @@ impl Pending {
         let keep_finished = always_keep
             || (made.is_some()
                 && retain_built_graphics(guarded, &GUARDED_BUILDS, &DRAWN_COMMIT_LOW, refresh_drawn_commit_guard));
-        if made.is_none() || !self.release_if_unasked(keep_finished) {
+        let published = if made.is_none() || !self.release_if_unasked(keep_finished) {
             if hinted && keep_finished && made.is_some() {
                 prefetch::kept(self);
             }
@@ -292,15 +294,19 @@ impl Pending {
             }
             let kept = if compute { &KEPT_COMPUTE } else { &KEPT_FOR_DRAWS };
             kept.fetch_add(u64::from(made.is_some()), Ordering::Relaxed);
-            let _ = self.made.set(made);
+            self.made.set(made).is_ok()
         } else {
             RELEASED.fetch_add(1, Ordering::Relaxed);
             drop(made);
-        }
+            false
+        };
         {
             let (lock, done) = &DONE;
             let _held = lock.lock().unwrap_or_else(|e| e.into_inner());
             done.notify_all();
+        }
+        if published && let Some(began) = opt65_began {
+            opt65::published(self, began.elapsed());
         }
         #[cfg(feature = "diagnostics")]
         if let Some((count, first, last)) = self.dropped.lock().unwrap_or_else(|e| e.into_inner()).take() {
@@ -988,7 +994,7 @@ pub(crate) fn ready(p: &Arc<Pending>) -> Option<&HostPipeline> {
     if p.asked.load(Ordering::Relaxed) == u64::MAX
         && p.asked.compare_exchange(u64::MAX, frame, Ordering::Relaxed, Ordering::Relaxed).is_ok()
     {
-        prefetch::first_ask(p);
+        prefetch::first_ask(p, frame);
         if let Some(base) = &p.base {
             // The next start makes the variant with its pipeline ([`listed`]).
             super::created::note_quad(&base.key);
@@ -1261,6 +1267,7 @@ fn wait_for(p: &Arc<Pending>, frame: u64) {
         }
     }
     let waited = started.elapsed();
+    opt65::wait(p, frame, waited);
     BLOCKED_US.fetch_add(waited.as_micros() as u64, Ordering::Relaxed);
     if long_in_play(waited, holding_input()) {
         // Said for the first 16 and then at each power of two: which pipeline

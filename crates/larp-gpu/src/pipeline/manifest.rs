@@ -205,6 +205,21 @@ pub(crate) fn load() {
     if MANIFEST.set(loaded).is_err() {
         return;
     }
+    if super::make::opt65::enabled() {
+        // A short fingerprint is for correlating logs only. decode() always
+        // validates the complete, adapter-scoped identity above.
+        let id = u64::from_be_bytes(identity[..8].try_into().unwrap());
+        let state = match found {
+            "this build's" => "match",
+            STALE => "stale",
+            "none" => "absent",
+            _ => "unreadable",
+        };
+        tracing::info!(
+            "Opt65 identity id={id:016x} state={state} entries={count} load_us={}",
+            began.elapsed().as_micros()
+        );
+    }
     let ms = began.elapsed().as_millis() as u64;
     if count > 0 {
         tracing::info!(entries = count, ?mode, ms, "pipeline warm manifest: loaded, pipelines with a blob on disk are passed over undescribed");
@@ -471,7 +486,14 @@ fn identity_now(dir: &Path) -> Option<[u8; IDENTITY]> {
         // After the host is made: its device primes the samplers.
         samplers: super::samplers::identity(),
         modules: [module("d3d12.dll"), module("D3D12Core.dll")],
-        env: blob_env(std::env::vars_os()),
+        env: {
+            let vars = std::env::vars_os();
+            if super::make::opt65::enabled() {
+                profile_env(vars)
+            } else {
+                blob_env(vars)
+            }
+        },
     };
     Some(parts.identity())
 }
@@ -604,9 +626,50 @@ fn blob_env(vars: impl Iterator<Item = (OsString, OsString)>) -> Vec<(Vec<u8>, V
     env
 }
 
+/// Only normalize settings that select timing samples or CPU diagnostics.
+/// Play and Diagnose differ in bit 0 of Opt47 (Opt41 timeline). Preserve all
+/// other bits, including replacement selection. Unknown values pass through.
+fn profile_env(vars: impl Iterator<Item = (OsString, OsString)>) -> Vec<(Vec<u8>, Vec<u8>)> {
+    blob_env(vars.map(|(key, value)| {
+        let canonical = match (key.to_str(), value.to_str()) {
+            (Some("LARP_OPT47_MASK"), Some(s)) => s.parse::<u8>().ok()
+                .filter(|v| *v < 128)
+                .map(|v| OsString::from((v & !1).to_string())),
+            (Some("LARP_OPT56_MODE"), Some("base" | "trace" | "capture")) => Some(OsString::from("base")),
+            (Some("LARP_OPT55_DIAG" | "LARP_OPT60_SAMPLE" | "LARP_OPT62_GAPS" | "LARP_OPT64_PHASES" | "LARP_OPT66_LATE"),
+                Some("0" | "1")) => Some(OsString::from("0")),
+            _ => None,
+        };
+        (key, canonical.unwrap_or(value))
+    }))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn opt65_capture_and_play_share_only_the_timing_profile() {
+        let env = |mask: &str, mode: &str, diag: &str, shader: &str| {
+            profile_env([
+                ("LARP_OPT47_MASK", mask), ("LARP_OPT56_MODE", mode),
+                ("LARP_OPT55_DIAG", diag), ("LARP_OPT60_SAMPLE", diag),
+                ("LARP_OPT62_GAPS", diag), ("LARP_OPT64_PHASES", diag), ("LARP_OPT66_LATE", diag),
+                ("LARP_OPT55_MASK", shader),
+            ].into_iter().map(|(k, v)| (k.into(), v.into())))
+        };
+        let play = env("126", "base", "0", "255");
+        assert_eq!(play, env("127", "capture", "1", "255"));
+        assert_eq!(play, env("127", "trace", "1", "255"));
+        assert_ne!(play, env("63", "capture", "1", "255"));
+        assert_ne!(play, env("127", "capture", "1", "127"));
+        assert_ne!(play, env("X", "base", "0", "255"));
+        assert_ne!(play, env("127", "unrecognized", "1", "255"));
+        for name in larp_shader::SWITCHES {
+            let identity = |v: &str| profile_env(std::iter::once((OsString::from(*name), v.into())));
+            assert_ne!(identity("0"), identity("1"), "{name}");
+        }
+    }
 
     fn parts() -> Parts {
         Parts {

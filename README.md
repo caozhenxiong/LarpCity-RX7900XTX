@@ -1,7 +1,8 @@
 # LarpCity · RX 7900 XTX
 
-本仓库基于本地 LarpCity 1.3.1 AMD 源码快照，包含截至 Opt60 的图形运行时、资源预读、着色器实验、监控脚本和测试。当前版本的离线测试与游戏内实测分开记录。
+本仓库基于本地 LarpCity 1.3.1 AMD 源码快照，包含截至 Opt67 的图形运行时、资源预读、着色器实验、监控脚本和测试。当前版本的离线测试与游戏内实测分开记录。
 
+- [Opt61–67 独立测试版、使用方式与监控说明](rx7900xtx/opt67/README.md) · [七项独立开关](rx7900xtx/opt67/opt67.ini)
 - [Opt56–60 实施回顾与 Opt61–67 计划](rx7900xtx/opt60/PLAN.md) · [Opt60 集成版与独立开关](rx7900xtx/opt60/README.md) · [Opt56 诊断基线](rx7900xtx/opt56/README.md)
 - [Opt56 与 Opt60 诊断对比](rx7900xtx/opt60/results-2026-12-14.md) · [139 个窗口](rx7900xtx/opt60/windows-2026-12-14.csv) · [19,660 帧耗时](rx7900xtx/opt60/frames-2026-12-14.csv) · [离线交互图](rx7900xtx/opt60/diagnosis-2026-12-14.html)
 - [Opt55 集成版、启动入口与离线验证](rx7900xtx/opt55/README.md) · [Opt55 游戏内实测报告](rx7900xtx/opt55/results-2026-12-14.md)
@@ -48,7 +49,7 @@ if ((Get-FileHash -LiteralPath $table -Algorithm SHA256 -ErrorAction Stop).Hash 
 cargo build --release --locked -p larp --bin larp
 ```
 
-游戏文件、存档、运行库、DXIL 编译产物、管线缓存、原始日志和本机配置均不随仓库提供。Opt40、Opt47、Opt55、Opt56 和 Opt60 启动脚本用于配套的本地安装目录，直接克隆后需另行准备运行环境。下方保留上游说明和许可信息。
+游戏文件、存档、运行库、DXIL 编译产物、管线缓存、原始日志和本机配置均不随仓库提供。Opt40、Opt47、Opt55、Opt56、Opt60 和 Opt67 启动脚本用于配套的本地安装目录，直接克隆后需另行准备运行环境。下方保留上游说明和许可信息。
 
 ## LarpCity (`larp`)
 

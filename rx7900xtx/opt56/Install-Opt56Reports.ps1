@@ -1,8 +1,9 @@
 # Install the tracked support files next to an existing standalone build.
 # The Opt40/47 wire formats remain valid. No writes to old packages.
-param([Parameter(Mandatory=$true)][string]$Package, [switch]$Opt60)
+param([Parameter(Mandatory=$true)][string]$Package, [switch]$Opt60, [switch]$Opt67)
 $ErrorActionPreference = 'Stop'
-$edition = if ($Opt60) { 'Opt60' } else { 'Opt56' }
+if ($Opt67) { $Opt60=$true }
+$edition = if ($Opt67) { 'Opt67' } elseif ($Opt60) { 'Opt60' } else { 'Opt56' }
 $dest = Get-Item -LiteralPath $Package
 if (!$dest.PSIsContainer -or $dest.Name -ne "LarpCity-RX7900XTX-$edition" -or ($dest.Attributes -band [IO.FileAttributes]::ReparsePoint)) { throw "Expected the independent $edition folder." }
 $checks = Get-Item -LiteralPath (Join-Path $dest.FullName 'checks')
@@ -30,7 +31,17 @@ $compare = $compare.Replace('47',$edition.Substring(3)).Replace('|30|40))$', '|3
 $editionDir = Join-Path $base $edition
 if ($Opt60) {
     foreach ($file in 'Update-Opt60Hints.ps1','report60.py') {
-        Copy-Item -LiteralPath (Join-Path $editionDir $file) -Destination $checks.FullName -Force
+        Copy-Item -LiteralPath (Join-Path $base "opt60\$file") -Destination $checks.FullName -Force
+    }
+    if ($Opt67) {
+        foreach ($file in 'report67.py','gpu67.py','lifetime67.py') {
+            Copy-Item -LiteralPath (Join-Path $editionDir $file) -Destination $checks.FullName -Force
+        }
+        $old60 = Join-Path $dest.Parent.FullName 'LarpCity-RX7900XTX-Opt60'
+        $seed = Join-Path $checks.FullName 'reference-Opt60.log'
+        if (!(Test-Path -LiteralPath $seed)) {
+            Copy-Item -LiteralPath (Join-Path $old60 'logs\play-Opt60-Diagnose.log') -Destination $seed
+        }
     }
     $sample = Join-Path $dest.Parent.FullName 'LarpCity-RX7900XTX-Opt56\logs\play-Opt56-Diagnose.log'
     $reference = Join-Path $checks.FullName 'reference-Opt56.log'
@@ -54,7 +65,7 @@ foreach ($file in 'Launch-Opt56.ps1','Play-Opt56.cmd','Diagnose-Opt56.cmd','Reco
     $encoding = if ($file.EndsWith('.cmd')) { [Text.Encoding]::ASCII } else { $utf8 }
     $target = $file.Replace('Opt56',$edition)
     if ($Opt60 -and $file.EndsWith('.cmd')) {
-        $lines = @($lines | ForEach-Object { $_.Replace('Launch-Opt56.ps1','Launch-Opt60.ps1').Replace(' - Opt56 - ',' - Opt60 - ') })
+        $lines = @($lines | ForEach-Object { $_.Replace('Launch-Opt56.ps1',"Launch-$edition.ps1").Replace(' - Opt56 - '," - $edition - ") })
     }
     [IO.File]::WriteAllLines((Join-Path $dest.FullName $target), $lines, $encoding)
 }

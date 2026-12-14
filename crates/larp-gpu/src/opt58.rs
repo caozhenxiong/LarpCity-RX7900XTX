@@ -536,30 +536,74 @@ impl Counts {
 // Opt60 scheduling feedback uses only the fixed Opt56 comparison stratum:
 // first call in lighting (phase ID 1), graphics queue, original split and
 // packed layout. Never pool other ordinals, zero work or cross-window flights.
+fn comparable(w: &Window, report: u64, row: &Row) -> bool {
+    let sample = row.sample;
+    let ex = row.execution;
+    let layout = sample.layout;
+    let target = sample.target;
+    row.status == "paired" && row.groups > 0 && row.ticks > 0 && row.hz > 0
+        && sample.recorded_report == report && ex.report == report
+        && ex.executions == 1 && ex.queue == crate::queues::GRAPHICS
+        && sample.ordinal == 1 && sample.phase == 1
+        && layout.stride == 12 && layout.split == (target != 0)
+        && layout.bytes(0).is_some() && w.counts[target].overflow == 0
+}
+
 fn matched(w: &Window, report: u64) -> [u16; 3] {
     let mut pairs = [0; 3];
     for row in &w.rows {
-        let sample = row.sample;
-        let ex = row.execution;
-        let layout = sample.layout;
-        let target = sample.target;
-        if row.status == "paired" && row.groups > 0 && row.ticks > 0 && row.hz > 0
-            && sample.recorded_report == report && ex.report == report
-            && ex.executions == 1 && ex.queue == crate::queues::GRAPHICS
-            && sample.ordinal == 1 && sample.phase == 1
-            && layout.stride == 12 && layout.split == (target != 0)
-            && layout.bytes(0).is_some() && w.counts[target].overflow == 0
-        {
-            pairs[target] += 1;
+        if comparable(w, report, row) {
+            pairs[row.sample.target] += 1;
         }
     }
     pairs
+}
+
+// The dedicated timestamps enclose all parts of one logical dispatch.
+// Stratify by its number of nonempty parts; never divide phase time by
+// sampled groups or claim a separate duration for each of the four calls.
+#[derive(Clone, Copy, Default)]
+struct Paired64 {
+    samples: u16,
+    groups: u64,
+    gpu_us: f64,
+}
+
+fn paired64(w: &Window, report: u64) -> [[Paired64; 4]; 3] {
+    let mut strata = [[Paired64::default(); 4]; 3];
+    for row in &w.rows {
+        if !comparable(w, report, row) || row.nonempty == 0 || row.nonempty > row.sample.layout.calls() {
+            continue;
+        }
+        let bin = &mut strata[row.sample.target][row.nonempty as usize - 1];
+        bin.samples += 1;
+        bin.groups += row.groups;
+        bin.gpu_us += row.ticks as f64 * 1e6 / row.hz as f64;
+    }
+    strata
+}
+
+fn emit64(w: &Window, report: u64) {
+    let queue = crate::queues::GRAPHICS;
+    for (shader, bins) in WATCH.into_iter().zip(paired64(w, report)) {
+        for (i, bin) in bins.into_iter().enumerate() {
+            if bin.samples > 0 {
+                tracing::info!(
+                    "Opt64 pairs report={report} queue={queue} phase=1 shader={shader} nonempty={} samples={} groups={} gpu_us={:.8} ns_group={:.8}",
+                    i + 1, bin.samples, bin.groups, bin.gpu_us, bin.gpu_us * 1e3 / bin.groups as f64
+                );
+            }
+        }
+    }
 }
 
 pub(crate) fn report(report: u64) -> [u16; 3] {
     WINDOW.store(report + 1, Relaxed);
     let w = std::mem::take(&mut *window().lock().unwrap_or_else(|e| e.into_inner()));
     let pairs = matched(&w, report);
+    if crate::cardzones::phases64() {
+        emit64(&w, report);
+    }
     for (i, c) in w.counts.iter().enumerate() {
         let shader = WATCH[i];
         let pending = PENDING[i].load(Relaxed);
@@ -676,6 +720,35 @@ mod tests {
         w.counts[0].overflow = 1;
         assert_eq!(matched(&w, 3), [0, 0, 1]);
         assert_eq!(matched(&w, 4), [0; 3]);
+    }
+
+    #[test]
+    fn opt64_normalizes_only_matched_samples_in_the_same_nonempty_stratum() {
+        let hit = Row {
+            sample: Sample { target: 1, ordinal: 1, phase: 1, layout: packed(true),
+                recorded_report: 42, ..Default::default() },
+            generation: 6, execution: Execution { report: 42, executions: 1, ..Default::default() },
+            fence: 1, status: "paired", args: [[0; 3]; 4], nonempty: 2, groups: 100, ticks: 4, hz: 1_000_000,
+        };
+        let mut w = Window::default();
+        w.rows.extend([
+            hit,
+            Row { groups: 500, ticks: 12, hz: 2_000_000, ..hit },
+            Row { nonempty: 1, ..hit },
+            Row { status: "replay", ..hit },
+            Row { nonempty: 0, ..hit },
+            Row { nonempty: 5, ..hit },
+            Row { execution: Execution { report: 43, ..hit.execution }, ..hit },
+        ]);
+        let results = paired64(&w, 42);
+        assert_eq!(results[1][0].samples, 1);
+        assert_eq!(results[1][1].samples, 2);
+        assert_eq!(results[1][1].groups, 600);
+        assert_eq!(results[1][1].gpu_us, 10.);
+        assert_eq!(results[1][2].samples, 0);
+        w.counts[1].overflow = 1;
+        assert_eq!(paired64(&w, 42)[1][1].samples, 0);
+        assert_eq!(paired64(&w, 43)[1][1].samples, 0);
     }
 
     #[test]

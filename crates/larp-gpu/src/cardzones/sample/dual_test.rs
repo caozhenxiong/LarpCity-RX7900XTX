@@ -212,8 +212,19 @@ fn opt55_scoring_does_not_capture() {
 #[test]
 #[ignore = "run alone on RX 7900 XTX with Opt60 diagnostic switches"]
 fn opt60_late_capture_on_both_device_queues() {
+    diagnostic_route(false);
+}
+
+#[test]
+#[ignore = "run alone on RX 7900 XTX with Opt60, LARP_OPT66_LATE and LARP_OPT64_PHASES"]
+fn opt66_quality_route_on_both_device_queues() {
+    diagnostic_route(true);
+}
+
+fn diagnostic_route(quality: bool) {
     larp_core::logging::init();
     let host = crate::host::host().expect("D3D12 device");
+    if quality { assert!(crate::cardzones::phases64()); }
     assert!(super::opt60::enabled() && crate::opt56::capture());
     assert!(requested() && paged() && !active() && !times());
     // SAFETY: each queue signals its own live test fence.
@@ -221,21 +232,52 @@ fn opt60_late_capture_on_both_device_queues() {
         host.device.CreateFence(0, D3D12_FENCE_FLAG_NONE).unwrap()
     });
     let mut observed = Vec::new();
-    for report in 1..=55 {
+    let last = if quality { 84 } else { 55 };
+    for report in 1..=last {
+        if quality {
+            match report {
+                1 | 13 => crate::cardzones::opt66_context([2560, 1440], [3840, 2160]),
+                9 => crate::cardzones::opt66_context([2224, 1248], [3840, 2160]),
+                _ => {}
+            }
+        }
         for _ in 0..125 {
             super::present55(40_000);
         }
         if active() {
             observed.push(report);
-            for queue in [GRAPHICS, COMPUTE] {
+            // Alternate the two queues twice so their measured horizons
+            // intersect. Private single-list fences are signalled uniquely.
+            let visits = if quality { 4 } else { 2 };
+            let mut previous = 0;
+            let mut queued = [0; 2];
+            for visit in 0..visits {
+                let queue = [GRAPHICS, COMPUTE][visit % 2];
                 let list = host.new_list().unwrap();
-                crate::cardzones::title_records(Some("phase 19: indirect lighting"));
+                crate::cardzones::title_records(Some(if quality {
+                    "phase 1: lighting"
+                } else {
+                    "phase 19: indirect lighting"
+                }));
                 for i in 0..16 {
                     mark(&list, 1 + i % 2, || Cow::Borrowed(SHADER[queue]));
                 }
                 list.close();
-                host.run_own_on_queue_for_test(queue, &list.list, &fences[queue], report).unwrap();
-                wait_for_signal(&fences[queue], report);
+                let signal = report * 4 + visit as u64;
+                let enter = crate::host::now_us();
+                host.run_own_on_queue_for_test(queue, &list.list, &fences[queue], signal).unwrap();
+                let returned = crate::host::now_us();
+                if quality {
+                    // Measure the actual test API. It has no submission lock.
+                    let marks = crate::opt57::Marks { id: signal, ready: enter, ..Default::default() };
+                    crate::opt62::call(crate::host::thread_id(), queue, marks,
+                        previous, queued[queue], enter, returned, 0);
+                    previous = returned;
+                    queued[queue] = enter;
+                }
+                let before = crate::host::now_us();
+                wait_for_signal(&fences[queue], signal);
+                if quality { crate::opt62::wait(before, crate::host::now_us()); }
                 landed(queue, &list, Sending::default());
                 assert_eq!(list.zones.marks().marks.len(), 16);
             }
@@ -244,6 +286,12 @@ fn opt60_late_capture_on_both_device_queues() {
         after_report(9700., 125., false);
         assert!(SUMS.iter().all(|s| s.lock().unwrap().is_none()));
     }
-    assert_eq!(observed, [4, 5, 16, 17, 25, 26, 43, 44]);
+    if quality {
+        // #9 drains the already-armed burst. #1 and #9-13 cannot count
+        // toward the thresholds (valid #6, #17, #30, #68 on a quiet route).
+        assert_eq!(observed, [8, 9, 24, 25, 37, 38, 75, 76]);
+    } else {
+        assert_eq!(observed, [4, 5, 16, 17, 25, 26, 43, 44]);
+    }
     assert!(!active());
 }

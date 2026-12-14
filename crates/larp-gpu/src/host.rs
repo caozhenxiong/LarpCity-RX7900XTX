@@ -1905,6 +1905,12 @@ pub(crate) fn reap_now<T: Send + 'static>(bytes: usize, object: T) {
 /// kept until a running submission finished, since the start.
 static RETIREMENTS: [std::sync::atomic::AtomicU64; 2] = [const { std::sync::atomic::AtomicU64::new(0) }; 2];
 
+/// The already queued retirement count and outstanding reaper bytes.
+/// Do not wait on any submission/retire locks from an exit callback.
+pub(crate) fn retirement_snapshot61() -> (usize, usize) {
+    (RETIRED_QUEUED.load(Ordering::Relaxed), REAPER_BYTES.load(Ordering::Relaxed))
+}
+
 /// For the memory line (`crate::shadow::memory_line`): the objects that
 /// wait for a submission to finish now ([`RETIRED`], [`RETIRED_RELEASE`],
 /// and any pre-[`STARTED`] [`SUBMIT_WINDOW`] items).
@@ -9360,7 +9366,9 @@ impl Host {
         let _ = unsafe { self.queues[queue].Signal(&clock.fences[queue], state.sent[queue]) };
         if state.idle[queue].take().is_some() {
             if let Some((since, worked_then)) = state.none.take() {
-                CARD_CLOCK_US[0].fetch_add(since.elapsed().as_micros() as u64, Ordering::Relaxed);
+                let span_us = since.elapsed().as_micros() as u64;
+                CARD_CLOCK_US[0].fetch_add(span_us, Ordering::Relaxed);
+                crate::opt62::observed_idle(span_us);
                 CARD_CLOCK_US[1].fetch_add(worked().saturating_sub(worked_then), Ordering::Relaxed);
             }
             clock_both(&mut state);

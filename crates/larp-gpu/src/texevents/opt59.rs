@@ -8,10 +8,15 @@ use std::cell::Cell;
 use std::sync::atomic::{AtomicU64, Ordering::Relaxed};
 use std::sync::{Arc, OnceLock};
 
+mod opt61;
+mod opt63;
+pub use opt61::{begin_opt61, drain_opt61, finish_opt61};
+pub(crate) use opt61::Publisher;
+
 const MIB: u64 = 1 << 20;
 const MAX_TEXTURE: u64 = 4 * MIB;
 const MAX_BYTES: u64 = 64 * MIB;
-const MAX_COUNT: u64 = 128;
+pub(crate) const MAX_COUNT: u64 = 128;
 const ONE: u64 = 1 << 32;
 const MASK: u64 = ONE - 1;
 static LIVE: AtomicU64 = AtomicU64::new(0);
@@ -36,15 +41,22 @@ fn enabled() -> bool {
 // Charge the default alignment, even when D3D12MA succeeds at 4 KiB.
 fn reserve(live: &AtomicU64, bytes: u64) -> bool {
     if !(1..=MAX_TEXTURE).contains(&bytes) {
+        opt63::limited(opt63::Limit::Size);
         return false;
     }
-    live.fetch_update(Relaxed, Relaxed, |old| {
+    let result = live.fetch_update(Relaxed, Relaxed, |old| {
         if old >> 32 >= MAX_COUNT || (old & MASK) + bytes > MAX_BYTES {
             return None;
         }
         Some(old + ONE + bytes)
-    })
-    .is_ok()
+    });
+    match result {
+        Ok(_) => true,
+        Err(old) => {
+            opt63::limited(if old >> 32 >= MAX_COUNT { opt63::Limit::Count } else { opt63::Limit::Bytes });
+            false
+        }
+    }
 }
 
 fn room(commit: Option<(u64, u64)>, vram: Option<(u64, u64)>, ram_ok: bool) -> bool {
@@ -101,6 +113,7 @@ impl Drop for Claim {
 pub(crate) struct Prepared {
     texture: Cell<Option<(ID3D12Resource, u64)>>,
     claim: Claim,
+    timing: opt63::Timing,
 }
 
 fn take_for<T, R>(owner: &T, requesting: &T, resource: &Cell<Option<R>>) -> Option<R> {
@@ -112,8 +125,13 @@ fn take_for<T, R>(owner: &T, requesting: &T, resource: &Cell<Option<R>>) -> Opti
 }
 
 impl Prepared {
+    pub(crate) fn queued(&mut self) {
+        self.timing.queued();
+    }
+
     pub(super) fn take(&self, requesting: &Hosted) -> Option<(ID3D12Resource, u64)> {
         let pair = take_for(&*self.claim.owner, requesting, &self.texture)?;
+        self.timing.adopted();
         HITS.fetch_add(1, Relaxed);
         Some(pair)
     }
@@ -125,15 +143,30 @@ impl Drop for Prepared {
             // Never published or referenced on a list. The normal resource,
             // if any, is still retired by Hosted after its last GPU use.
             DISCARDED.fetch_add(1, Relaxed);
+            opt63::discard(self.claim.owner.made.get().is_some());
         }
     }
 }
 
-pub(crate) fn prepare(into: &Arc<Hosted>) -> Option<Box<Prepared>> {
+pub(crate) fn prepare_upload(into: &Arc<Hosted>, output: &mut Option<Box<Prepared>>) -> Option<Publisher<'static>> {
     if !enabled() {
         return None;
     }
     CANDIDATES.fetch_add(1, Relaxed);
+    let publisher = if opt61::enabled() {
+        let Some(permit) = opt61::publisher() else {
+            opt63::closed();
+            return None;
+        };
+        Some(permit)
+    } else {
+        None
+    };
+    *output = prepare(into);
+    if output.is_some() { publisher } else { None }
+}
+
+fn prepare(into: &Arc<Hosted>) -> Option<Box<Prepared>> {
     if into.made.get().is_some() {
         READY.fetch_add(1, Relaxed);
         return None;
@@ -152,7 +185,8 @@ pub(crate) fn prepare(into: &Arc<Hosted>) -> Option<Box<Prepared>> {
 }
 
 fn stage(mut claim: Claim) -> Option<Box<Prepared>> {
-    if !headroom() {
+    let allowed = if opt63::enabled() { opt63::headroom() } else { headroom() };
+    if !allowed {
         PRESSURE.fetch_add(1, Relaxed);
         return None;
     }
@@ -176,7 +210,9 @@ fn stage(mut claim: Claim) -> Option<Box<Prepared>> {
     }
     ATTEMPTED.fetch_add(1, Relaxed);
     let mut query = 0;
+    let start = opt63::start();
     let pair = owner.allocate_texture(crate::opt56::diagnose(), &mut query);
+    let timing = opt63::Timing::created(start);
     PRODUCER_QUERY_US.fetch_add(query, Relaxed);
     let Some(pair) = pair.filter(|(_, actual)| (1..=bytes).contains(actual)) else {
         // Do not negative-cache speculative failures. First use retries.
@@ -188,6 +224,7 @@ fn stage(mut claim: Claim) -> Option<Box<Prepared>> {
     let result = Prepared {
         texture: Cell::new(Some(pair)),
         claim,
+        timing,
     };
     // A real request may have raced us. Drop immediately on the worker
     // if already known. Otherwise OnceLock arbitrates at normal first use.
@@ -256,6 +293,8 @@ pub(super) fn raced(mip: bool, us: u64) {
 /// Worker and submission counters cross windows. Hits and discards refer to
 /// consumption of a staged resource, possibly created in an earlier window.
 pub(crate) fn report(report: u64) {
+    opt61::report(report);
+    opt63::report(report);
     let live = LIVE.load(Relaxed);
     let take = |v: &AtomicU64| v.swap(0, Relaxed);
     tracing::info!(

@@ -20,6 +20,7 @@ mod capture;
 mod dual_test;
 pub(crate) mod observe;
 mod opt60;
+pub(crate) mod opt66;
 mod timeline;
 pub(super) use timeline::interval;
 

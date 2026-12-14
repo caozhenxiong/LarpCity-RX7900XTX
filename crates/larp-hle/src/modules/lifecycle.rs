@@ -381,6 +381,7 @@ pub(crate) fn end_title(why: &'static str, then: Box<dyn FnOnce() + Send>) {
         return;
     }
     tracing::info!("title: constraining then suspending ({why})");
+    larp_gpu::begin_opt61();
     // Whoever comes first (the routines or the deadline) runs `then`; the
     // other waits for it, so the process never ends halfway through.
     let then = std::sync::Arc::new(Mutex::new(Some(then)));
@@ -388,6 +389,7 @@ pub(crate) fn end_title(why: &'static str, then: Box<dyn FnOnce() + Send>) {
         let mut then = then.lock().unwrap_or_else(|e| e.into_inner());
         tracing::info!("title: ending ({how})");
         if let Some(then) = then.take() {
+            larp_gpu::finish_opt61();
             larp_gpu::flush_opt57();
             larp_gpu::flush_opt56();
             then();
@@ -401,6 +403,9 @@ pub(crate) fn end_title(why: &'static str, then: Box<dyn FnOnce() + Send>) {
         larp_tracy::thread_name("larp: title suspend routines");
         super::placement::title_thread();
         constrain_then_suspend(&CONSTRAINED, &ROUTINES);
+        // Keep driver release work away from the deadline thread and
+        // outside the winner's lock. Never delay the save callbacks.
+        larp_gpu::drain_opt61();
         finish("suspended");
     });
     std::thread::spawn(move || {

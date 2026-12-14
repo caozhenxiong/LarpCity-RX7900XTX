@@ -1,14 +1,15 @@
-# Shared launcher for the standalone Opt56 and Opt60 packages. Scoring never starts timestamp capture.
+# Shared launcher for the standalone Opt56, Opt60 and Opt67 packages. Scoring never starts timestamp capture.
 param(
     [switch]$CheckOnly, [switch]$Intro, [switch]$Diagnose, [switch]$Rgp,
-    [switch]$WarmOnly, [switch]$NoReadback, [switch]$Retain,
+    [switch]$Opt60Baseline, [switch]$WarmOnly, [switch]$NoReadback, [switch]$Retain,
     [switch]$NoPrepare, [switch]$BaselineHints, [switch]$LegacySampling, [switch]$MirrorLookup
 )
 $ErrorActionPreference = 'Stop'
 if (![Environment]::Is64BitProcess) { throw 'Start in 64-bit Windows PowerShell.' }
 if (($CheckOnly -and $WarmOnly) -or ($Rgp -and ($Diagnose -or $WarmOnly))) { throw 'Choose only one check, warmup or capture mode.' }
-if (($NoReadback -and !$Diagnose) -or ($Retain -and ($Rgp -or $WarmOnly)) -or ($Diagnose -and $WarmOnly)) {
-    throw 'NoReadback requires Diagnose. Keep candidate, warmup and RGP runs separate.'
+if (($NoReadback -and !$Diagnose) -or ($Retain -and ($Rgp -or $WarmOnly)) -or
+    ($Diagnose -and $WarmOnly -and [IO.Path]::GetFileName($PSCommandPath) -ne 'Launch-Opt67.ps1')) {
+    throw 'NoReadback requires Diagnose. Check profile and warmup compatibility.'
 }
 $Case = if ($Retain) { 'Retain' } else { 'Default' }
 $profile56 = if ($Retain) {
@@ -24,9 +25,11 @@ $cache = Join-Path $here 'cache'
 $logs = Join-Path $here 'logs'
 $checks = Join-Path $here 'checks'
 $shaders = Join-Path $bin 'shader-replace'
-$edition60 = [IO.Path]::GetFileName($PSCommandPath) -eq 'Launch-Opt60.ps1'
+$edition67 = [IO.Path]::GetFileName($PSCommandPath) -eq 'Launch-Opt67.ps1'
+$edition60 = $edition67 -or [IO.Path]::GetFileName($PSCommandPath) -eq 'Launch-Opt60.ps1'
+if ($Opt60Baseline -and !$edition67) {throw 'Opt60Baseline requires Opt67.'}
 if (!$edition60 -and ($NoPrepare -or $BaselineHints -or $LegacySampling -or $MirrorLookup)) { throw 'Opt60 switches require Opt60.' }
-$edition = if ($edition60) { 'Opt60' } else { 'Opt56' }
+$edition = if ($edition67) { 'Opt67' } elseif ($edition60) { 'Opt60' } else { 'Opt56' }
 $mode = $edition
 if ($Case -ne 'Default') { $mode += "-$Case" }
 if ($Diagnose) { $mode += '-Diagnose' }
@@ -142,6 +145,8 @@ $next = @('monitor','cache','pages','helper','submit','prefix','joint','rdna')
 $keys += $modules + $next
 if ($edition60) { $keys += @('learnpso','mip59','sample60','mirror59') }
 $capacity = $null
+$features67 = [ordered]@{drain61='DRAIN';gaps62='GAPS';prepare63='PREPARE';phases64='PHASES';pso65='PSO';late66='LATE';recheck67='RECHECK'}
+if ($edition67) { $keys += @($features67.Keys) }
 foreach ($entry in Get-Content -LiteralPath (Join-Path $here "$edition.ini")) {
     $item=($entry -replace '[;#].*$','').Trim()
     if (!$item) {continue}
@@ -165,11 +170,23 @@ if ($edition60) {
     $env:LARP_OPT59_PREPARE = $switches.mip59
     $env:LARP_OPT59_MIRROR = $switches.mirror59
     $env:LARP_OPT60_SAMPLE = if ($Diagnose) { $switches.sample60 } else { '0' }
-    Write-Host "Opt60 PSO learning=$($switches.learnpso) / mip preparation=$env:LARP_OPT59_PREPARE / mirror lookup=$env:LARP_OPT59_MIRROR / adaptive sampling=$env:LARP_OPT60_SAMPLE"
+    Write-Host "$edition PSO learning=$($switches.learnpso) / mip preparation=$env:LARP_OPT59_PREPARE / mirror lookup=$env:LARP_OPT59_MIRROR / adaptive sampling=$env:LARP_OPT60_SAMPLE"
+}
+$extras67 = @()
+if ($edition67) {
+    foreach ($key in $features67.Keys) {
+        $flag = $switches[$key]
+        if ($Opt60Baseline -or (!$Diagnose -and $key -in 'gaps62','phases64','late66') -or
+            ($key -eq 'late66' -and $env:LARP_OPT60_SAMPLE -ne '1')) { $flag = '0' }
+        $var = 'LARP_OPT' + $key.Substring($key.Length-2) + '_' + $features67[$key]
+        Set-Item -LiteralPath "Env:$var" -Value $flag
+        $extras67 += "$key=$flag"
+    }
+    Write-Host "Opt67 $($extras67 -join ' ')"
 }
 function Update-LarpPriorityList([switch]$InspectOnly) {
     if ($edition60) {
-        & (Join-Path $checks 'Update-Opt60Hints.ps1') -HomeDir $here -InspectOnly:$InspectOnly -Baseline:($switches.learnpso -eq '0')
+        & (Join-Path $checks 'Update-Opt60Hints.ps1') -HomeDir $here -Opt67:$edition67 -InspectOnly:$InspectOnly -Baseline:($switches.learnpso -eq '0')
     } else {
         & (Join-Path $checks 'Update-Opt56Hints.ps1') -HomeDir $here -InspectOnly:$InspectOnly
     }
@@ -250,6 +267,7 @@ if ($WarmOnly) {
         Push-Location -LiteralPath $here
         try {
             if ($edition60) { Update-LarpPriorityList }
+            # Only the offline command. Match the dimensions and profile used by Diagnose.
             & $exe warm-catalog $cache
             $warmExit = $LASTEXITCODE
         } finally { Pop-Location }
@@ -282,6 +300,11 @@ else { Write-Host 'Light frame, resource and Windows counters. No automatic GPU 
 if ($CheckOnly) {
     foreach ($tool in 'Summarize-Opt56.ps1','Analyze-Opt56.py','light60.py','Compare-ABBA.py','Compare-Opt56.ps1','Export-Opt47.ps1','Measure-Opt55Shaders.ps1') {
         if (!(Test-Path -LiteralPath (Join-Path $checks $tool) -PathType Leaf)) { throw "Missing $tool" }
+    }
+    if ($edition67) {
+        foreach ($tool in 'gpu67.py','lifetime67.py','report67.py') {
+            if (!(Test-Path -LiteralPath (Join-Path $checks $tool) -PathType Leaf)) { throw "Missing $tool" }
+        }
     }
     $py = Get-Command -Name python.exe -CommandType Application -ErrorAction SilentlyContinue | Select-Object -First 1
     if ($py) {
@@ -337,6 +360,9 @@ try {
         $runFields += @('edition=60',"mip59=$env:LARP_OPT59_PREPARE","mirror59=$env:LARP_OPT59_MIRROR",
             "sample60=$env:LARP_OPT60_SAMPLE","learnpso=$($switches.learnpso)",
             "hints_sha256=$((Get-FileHash -LiteralPath (Join-Path $cache 'pipelines\opt17-hints.txt')).Hash)")
+    }
+    if ($edition67) {
+        $runFields = @($runFields | Where-Object { $_ -ne 'edition=60' }) + @('edition=67') + $extras67
     }
     $runFields | Set-Content -LiteralPath (Join-Path $logs "$stem.run.txt") -Encoding Ascii
     if ($Rgp) {

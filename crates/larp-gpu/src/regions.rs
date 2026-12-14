@@ -1642,6 +1642,7 @@ pub(crate) static WINDOW_READS_TAKEN: AtomicU64 = AtomicU64::new(0);
 /// first [`SAID_EACH`] one by one with the buffers met and the frame.
 #[cold]
 pub(crate) fn ask_reaches_taken(at: usize, len: usize, start: usize, bytes: usize, asker: &'static std::panic::Location<'static>) {
+    crate::opt67::conflict(at, len, true);
     let nth = WINDOW_READS_TAKEN.fetch_add(1, Relaxed) + 1;
     if nth <= SAID_EACH || nth.is_power_of_two() {
         tracing::error!(
@@ -1678,6 +1679,7 @@ static STALE_AT: std::sync::Mutex<Vec<(&'static std::panic::Location<'static>, u
 /// upscaler's level change in three runs.)
 #[cold]
 pub(crate) fn stale_read(at: usize, len: usize, from: &'static std::panic::Location<'static>) {
+    crate::opt67::conflict(at, len, false);
     STALE[0].fetch_add(1, Relaxed);
     STALE[1].fetch_add(len as u64, Relaxed);
     STALE[2].fetch_add(1, Relaxed);

@@ -148,7 +148,12 @@ pub(super) fn listed(p: &Pending) {
     let Some(Some(plan)) = PLAN.get() else {
         return;
     };
-    if p.graphics.is_none() || p.base.is_some() || p.computes() || p.made.get().is_some() {
+    if p.graphics.is_none() || p.base.is_some() || p.computes() {
+        return;
+    }
+    // The title and catalog can discover the same object concurrently.
+    // Even when already resident, account for a confirmed exact match.
+    if p.made.get().is_some() && !(super::opt65::enabled() && plan.exact.contains(p.key())) {
         return;
     }
     let kind = plan.target(
@@ -160,11 +165,30 @@ pub(super) fn listed(p: &Pending) {
         return;
     }
     mark(p, kind);
+    if kind == HOT && super::opt65::enabled() {
+        super::opt65::event("listed", p, crate::frame::current(), 0);
+    }
 }
 
 // Only the title's own post-load creations, never the entire catalog.
 // A dormant, disk-warmed PSO can now be queued ahead of its first bind.
 pub(super) fn created(p: &Pending) {
+    // An exact hint absent from the on-disk catalog can still be recognized
+    // when the title supplies its description. Never invent that description,
+    // consume a LIVE slot or bypass the memory check in admitted().
+    if p.prefetch.load(Relaxed) == 0
+        && p.graphics.is_some()
+        && p.base.is_none()
+        && !p.computes()
+        && p.asked.load(Relaxed) == u64::MAX
+        && let Some(Some(plan)) = PLAN.get()
+        && plan.exact.contains(p.key())
+        && super::opt65::enabled()
+    {
+        mark(p, HOT);
+        super::opt65::event("created", p, crate::frame::current(), 0);
+        return;
+    }
     if !PHASES_DONE.load(Relaxed)
         || !matches!(PLAN.get(), Some(Some(_)))
         || p.prefetch.load(Relaxed) != 0
@@ -181,6 +205,9 @@ pub(super) fn created(p: &Pending) {
         return;
     }
     mark(p, LIVE);
+    if p.prefetch.load(Relaxed) == LIVE && super::opt65::enabled() {
+        super::opt65::event("created", p, crate::frame::current(), 0);
+    }
 }
 
 // Called by the ordinary compiler worker. Never query commit on the draw
@@ -205,7 +232,7 @@ pub(super) fn kept(p: &Pending) {
     }
 }
 
-pub(super) fn first_ask(p: &Pending) {
+pub(super) fn first_ask(p: &Pending, frame: u64) {
     let kind = p.prefetch.load(Relaxed);
     if kind == 0 {
         return;
@@ -213,6 +240,9 @@ pub(super) fn first_ask(p: &Pending) {
     let ready = matches!(p.made.get(), Some(Some(_)));
     (if ready { &READY } else { &PENDING }).fetch_add(1, Relaxed);
     tracing::info!("Opt19 first pso={} kind={kind} ready={ready}", p.key());
+    // A worker can finish while the legacy record is written. Use the
+    // same observation, never re-read readiness after logging.
+    super::opt65::first(p, frame, ready);
 }
 
 pub(crate) fn report(report: u64) {
@@ -233,6 +263,9 @@ pub(crate) fn report(report: u64) {
     tracing::info!(
         "{tag} prefetch report={report} hot={hot} related={related} live={live} kept={kept} paused={paused} first_ready={ready} first_pending={pending}"
     );
+    if let Some(Some(plan)) = PLAN.get() && super::opt65::enabled() {
+        super::opt65::report(report, &plan.exact);
+    }
 }
 
 #[cfg(test)]

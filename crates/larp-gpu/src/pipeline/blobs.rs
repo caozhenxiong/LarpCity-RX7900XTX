@@ -484,6 +484,20 @@ pub(crate) fn take_last_name() -> Option<String> {
     LAST_NAME.with(|name| name.borrow_mut().take())
 }
 
+/// Opt65 only reuses the real state for an already described, cached PSO.
+/// Preserve the ordinary skip/verify path and never manufacture a disk hit.
+pub(super) fn live_lookup<T>(name: &str, lookup: impl FnOnce() -> Option<T>) -> Option<T> {
+    if WARMING.get().0 || entries_dir().is_none() {
+        return None;
+    }
+    let live = lookup()?;
+    if !on_disk(name) {
+        return None;
+    }
+    LAST_NAME.with(|last| *last.borrow_mut() = Some(name.to_owned()));
+    Some(live)
+}
+
 /// The folder this run's blobs are kept in: `None` with the blobs off
 /// ([`blobs_on`]), without a cache folder, or with blobs kept in process.
 pub(crate) fn entries_dir() -> Option<&'static Path> {

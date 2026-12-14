@@ -49,13 +49,13 @@ def read(stem, expected):
         name, sep, val = line.partition("=")
         require(sep and name not in meta and val.strip(), "invalid or duplicate run field")
         meta[name] = val.strip().lower()
-    # Opt60 varies only mip preparation. All other switches, shader
+    # Opt60/67 vary only mip preparation. All other switches, shader
     # settings and the exact warmup plan must be identical across the pair.
     prepared = expected == "prepare"
     if prepared:
-        require(meta.get("edition") == "60", "Opt60 preparation requires an Opt60 run")
+        require(meta.get("edition") in {"60","67"}, "preparation requires Opt60/67")
         expected = "base"
-    if meta.get("edition") == "60":
+    if meta.get("edition") in {"60","67"}:
         require(expected == "base" and meta.get("mip59") == str(int(prepared))
                 and meta.get("sample60") == "0" and meta.get("mirror59") in {"0", "1"}
                 and meta.get("learnpso") in {"0", "1"}
@@ -83,10 +83,15 @@ def read(stem, expected):
         policy = dict(re.findall(r"(\w+)=(\S+)", hits[0].lower()))
         require(all(policy.get(k) == v for k, v in fields.items()), f"inactive or different {label} policy")
 
-    if meta.get("edition") == "60":
+    if meta.get("edition") in {"60","67"}:
         for name, key in (("prepare", "mip59"), ("mirror", "mirror59")):
             states = re.findall(rf"\bOpt59 {name} report=\d+ enabled=([01])\b", log)
             require(states and all(v == meta[key] for v in states), "Opt59 runtime mismatch")
+    if meta.get("edition") == "67":
+        require(all(meta.get(k) == "0" for k in ("gaps62", "phases64", "late66")), "capture armed")
+        require(not re.search(r"0x8007000E|did not finish suspending|Opt61 lifecycle phase=timeout", log), "incomplete shutdown")
+        if meta.get("drain61") == "1":
+            require(re.search(r"Opt61 lifecycle phase=finish [^\n]*drained=1", log), "missing drain")
     win = unique(rows("windows"), "endUTC")
     queues = unique((q for q in rows("queues") if q["queue"] == "0"), "report")
     stream = unique(rows("stream"), "report")
@@ -175,12 +180,15 @@ def stats(rows):
 
 
 def compare(stems, span=None):
-    opt60 = "edition=60" in Path(str(stems[0]) + ".run.txt").read_text(encoding="utf-8-sig").splitlines()
+    opt60 = bool({"edition=60","edition=67"}.intersection(Path(str(stems[0]) + ".run.txt").read_text(encoding="utf-8-sig").splitlines()))
     trial = "prepare" if opt60 else "retain"
     runs = [read(s, mode) for s, mode in zip(stems, ("base", trial, trial, "base"), strict=True)]
     require(all(("edition" in m) == opt60 for m, *_ in runs), "mixed editions")
     if opt60:
         keys = ("edition", "learnpso", "mirror59", "hints_sha256")
+        if any(r[0]["edition"] == "67" for r in runs):
+            require(all(r[0]["edition"] == "67" for r in runs), "mixed editions")
+            keys += ("drain61", "gaps62", "prepare63", "phases64", "pso65", "late66", "recheck67")
         require(len({tuple(r[0][k] for k in keys) for r in runs}) == 1, "different switches or warmup lists")
     require(len({m["run"] for m, *_ in runs}) == len({r[3] for r in runs}) == 4, "duplicate run or samples")
     require(len({tuple(r[0][k] for k in SHARED) for r in runs}) == 1, "different builds/settings")

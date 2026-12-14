@@ -108,6 +108,7 @@ pub(super) fn report(window: u8, frames: f64) -> bool {
     {
         let a = calibrated(a, g, g.2, qhz);
         let b = calibrated(b, c, g.2, qhz);
+        crate::opt62::aligned(window, g.2, qhz, &a, &b, dropped);
         let total = |r: &[(i64, i64)]| r.iter().map(|&(x, y)| y - x).sum::<i64>();
         times = [total(&a), total(&b), intersection(&a, &b)].map(|ns| ns as f64 / 1e6 / frames);
     }

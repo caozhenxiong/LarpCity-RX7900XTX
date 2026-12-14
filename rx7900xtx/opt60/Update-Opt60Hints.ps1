@@ -2,7 +2,7 @@
 # pre-Opt56 history, without learning from Opt56 or current play sessions.
 param(
     [Parameter(Mandatory=$true)][string]$HomeDir,
-    [switch]$InspectOnly,
+    [switch]$InspectOnly, [switch]$Opt67,
     [switch]$Baseline
 )
 $ErrorActionPreference = 'Stop'
@@ -19,7 +19,7 @@ function Get-Opt60LocalDirectory([string]$Path) {
 $root = Get-Opt60LocalDirectory $HomeDir
 $checks = Get-Opt60LocalDirectory (Join-Path $root 'checks')
 $versions = @(16,19,25,30,55)
-if (!$Baseline) { $versions += 56 }
+if (!$Baseline) { $versions += 56; if ($Opt67) { $versions += 60 } }
 $files = @(foreach ($version in $versions) {
     $path = Join-Path $checks "reference-Opt$version.log"
     if (Test-Path -LiteralPath $path -PathType Leaf) {
@@ -32,6 +32,7 @@ if (!$Baseline) {
     # fragments, .log.err and incompatible switch combinations before ranking.
     $logs = Get-Opt60LocalDirectory (Join-Path $root 'logs')
     $name = '\Aplay-Opt60(?:(?:-Retain)?(?:-Diagnose(?:-NoReadback)?)?|-Rgp)(?:-[0-9]{8}-[0-9]{6}-[0-9]{3})?\.log\z'
+    if ($Opt67) { $name = $name.Replace('play-Opt60','play-Opt67') }
     $files += @(Get-ChildItem -LiteralPath $logs -File |
         Where-Object { $_.Name -cmatch $name -and !($_.Attributes -band [IO.FileAttributes]::ReparsePoint) } |
         Sort-Object -Property @{Expression='LastWriteTimeUtc';Descending=$true}, Name |

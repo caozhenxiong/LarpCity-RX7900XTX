@@ -103,6 +103,7 @@ pub(crate) fn report(report: u64) -> [u16; 3] {
         );
     }
     crate::texevents::opt59::report(report);
+    crate::opt67::report(report);
     if !diagnose() {
         return [0; 3];
     }

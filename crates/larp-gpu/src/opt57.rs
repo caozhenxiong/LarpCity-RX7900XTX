@@ -201,19 +201,22 @@ thread_local! {
 }
 
 #[must_use]
-pub(crate) struct Waiting(Option<Wait>);
+pub(crate) struct Waiting(Option<Wait>, u64);
 #[inline]
 pub(crate) fn waiting(reason: Wait) -> Waiting {
     if !crate::opt56::diagnose() {
-        return Waiting(None);
+        return Waiting(None, 0);
     }
-    STATE.with_borrow_mut(|s| s.clock.switch(reason, true, now_us()));
-    Waiting(Some(reason))
+    let start = now_us();
+    STATE.with_borrow_mut(|s| s.clock.switch(reason, true, start));
+    Waiting(Some(reason), start)
 }
 impl Drop for Waiting {
     fn drop(&mut self) {
         if let Some(reason) = self.0 {
-            STATE.with_borrow_mut(|s| s.clock.switch(reason, false, now_us()));
+            let end = now_us();
+            STATE.with_borrow_mut(|s| s.clock.switch(reason, false, end));
+            crate::opt62::wait(self.1, end);
         }
     }
 }
@@ -274,6 +277,10 @@ impl Drop for Outer {
             let nested = std::mem::take(&mut s.nested);
             row.returned = now_us();
             row.body_waits = s.clock.boundary(row.returned);
+            if nested == 0 && row.complete() {
+                crate::opt62::call(row.thread, row.queue, row.marks, row.prev_thread.at, row.prev_enter.at,
+                    row.enter, row.returned, row.gap_waits.iter().sum());
+            }
             let mut w = capture().lock().unwrap_or_else(|e| e.into_inner());
             if nested != 0 || !row.complete() {
                 w.top.nested += nested;

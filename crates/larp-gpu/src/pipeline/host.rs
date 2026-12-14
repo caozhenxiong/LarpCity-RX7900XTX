@@ -965,22 +965,29 @@ impl HostPipeline {
         if mesh.is_some() {
             // "triangles": the stream names its topology (`mesh_pipeline`).
             let name = super::blobs::name("mesh triangles", &root_blob, &[dxil(0), dxil(1)], &state);
-            // Before the host compiles it: a crash in the driver's compiler
-            // leaves this line without the "made" line after it.
-            tracing::trace!(?shaders, "host pipeline: creating");
-            let pso = match mesh_pipeline(&host.device, &root, code(0), code(1), g, sample_mask, depth_bounds, &name) {
-                Ok(pso) => pso,
-                // Its blob is on disk: not made now (`super::blobs::unless_on_disk`).
-                Err(_) if super::blobs::passed_over() => return None,
-                Err(e) => {
-                    tracing::warn!(error = %e, ?shaders, "host mesh pipeline: refused");
-                    host.log_messages();
-                    return None;
-                }
+            // The exact native key, not the title's hint, authorizes reuse.
+            // Keep every capture, timing, driver and finite-state exclusion.
+            let (pso, live_pso) = if share_live
+                && super::make::opt65::enabled()
+                && let Some(owner) = super::blobs::live_lookup(&name, || live::existing(&host.device, &name))
+            {
+                super::make::opt65::mesh_reused();
+                ((*owner).clone(), Some(owner))
+            } else {
+                tracing::trace!(?shaders, "host pipeline: creating");
+                let pso = match mesh_pipeline(&host.device, &root, code(0), code(1), g, sample_mask, depth_bounds, &name) {
+                    Ok(pso) => pso,
+                    Err(_) if super::blobs::passed_over() => return None,
+                    Err(e) => {
+                        tracing::warn!(error = %e, ?shaders, "host mesh pipeline: refused");
+                        host.log_messages();
+                        return None;
+                    }
+                };
+                tracing::trace!(?shaders, "host mesh pipeline: made");
+                crate::host::name(&pso, || format!("{shaders:?}"));
+                share(pso, name)
             };
-            tracing::trace!(?shaders, "host mesh pipeline: made");
-            crate::host::name(&pso, || format!("{shaders:?}"));
-            let (pso, live_pso) = share(pso, name);
             return Some(HostPipeline {
                 compute: false,
                 mesh: true,

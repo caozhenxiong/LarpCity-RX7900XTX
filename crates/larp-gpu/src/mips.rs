@@ -551,6 +551,31 @@ unsafe impl Send for Op {}
 
 static OPS: Mutex<Vec<Op>> = Mutex::new(Vec::new());
 
+/// Only after admission closed and all preparation publishers left. Detach
+/// solely private speculative resources. Keep every upload, lease, view
+/// change and copy in order, even if suspend timed out. Never drop a COM
+/// resource or wait for a worker while holding the ops lock.
+pub(crate) fn cancel_private61() -> Option<usize> {
+    let mut removed = [const { None }; crate::texevents::opt59::MAX_COUNT as usize];
+    let mut count = 0;
+    {
+        let mut ops = OPS.try_lock().ok()?;
+        for op in ops.iter_mut() {
+            if let Op::Upload { prepared, .. } = op
+                && prepared.is_some()
+            {
+                removed[count] = prepared.take();
+                count += 1;
+                if count == removed.len() {
+                    break;
+                }
+            }
+        }
+    }
+    drop(removed);
+    Some(count)
+}
+
 fn queue(ops: impl IntoIterator<Item = Op>) {
     OPS.lock().unwrap_or_else(|e| e.into_inner()).extend(ops);
 }
@@ -1154,17 +1179,23 @@ fn land(into: Destination, ok: bool, trace: &mut Landing) {
     trace.detile_us = trace.elapsed().saturating_sub(before_detile + trace.upload_us);
     // The storage worker has real copies. No MIPS, OPS or submission lock
     // here. Check-only reads, failed detile and loaded handles never enter.
-    if let Some(Op::Upload { into, prepared, .. }) = &mut d.upload {
-        *prepared = crate::texevents::opt59::prepare(into);
-    }
+    // Keep the publisher counted all the way through queue insertion.
+    let publisher = if let Some(Op::Upload { into, prepared, .. }) = &mut d.upload {
+        crate::texevents::opt59::prepare_upload(into, prepared)
+    } else {
+        None
+    };
     let before_publish = trace.elapsed();
     with_mips(|m| {
         trace.second_wait_us = trace.elapsed().saturating_sub(before_publish);
         let Ok(r) = record_in(&mut m.slots, handle) else { return };
         // Queued under the handles' lock, before a completion it allows.
         if let Some(mut upload) = d.upload {
-            if let Op::Upload { slow, .. } = &mut upload {
+            if let Op::Upload { slow, prepared, .. } = &mut upload {
                 *slow = trace.tag();
+                if let Some(item) = prepared {
+                    item.queued();
+                }
             }
             queue([upload]);
         }
@@ -1180,6 +1211,7 @@ fn land(into: Destination, ok: bool, trace: &mut Landing) {
         c.open -= 1;
         advance(&mut m.store, handle, r);
     });
+    drop(publisher);
     trace.second_hold_us = trace.elapsed().saturating_sub(before_publish + trace.second_wait_us);
 }
 
