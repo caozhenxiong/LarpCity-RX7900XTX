@@ -856,6 +856,9 @@ impl Shader {
             if super::bitcode::opt03::enabled() {
                 self.m.opt03_finish(passes);
             }
+            if super::bitcode::opt10::enabled() {
+                self.m.opt10_finish(passes);
+            }
             let used = self.m.usage();
             for (flag, used) in [
                 (flags::WAVE_OPS, used.wave_ops),
