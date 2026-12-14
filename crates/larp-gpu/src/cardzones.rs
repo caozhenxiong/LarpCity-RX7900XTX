@@ -95,6 +95,8 @@
 //! close in [`PROBE_EVERY`] reads its timestamps back twice with a
 //! timestamp between, and the report scales what the first took.
 
+pub(crate) mod opt04;
+
 use crate::host::HostList;
 use std::borrow::Cow;
 use std::cell::{Cell, RefCell};
@@ -125,10 +127,10 @@ pub(crate) const AFTER_UPSCALER: &str = "the title's work behind its upscaler di
 /// stores `"0 "`, which is off).
 pub(crate) fn times() -> bool {
     static ON: OnceLock<bool> = OnceLock::new();
-    *ON.get_or_init(|| larp_core::switch::on("LARP_CARD_TIMES"))
+    *ON.get_or_init(|| !opt04::selected() && larp_core::switch::on("LARP_CARD_TIMES"))
 }
 
-/// Whether lists take timestamps at all in this run.
+/// Continuous recording. Opt04 takes a short sample on title lists only.
 #[inline(always)]
 fn on() -> bool {
     larp_tracy::ON || times()
@@ -228,7 +230,8 @@ impl OnList {
 
     /// For a list taken into use again.
     pub(crate) fn reset(&self) {
-        if !on() {
+        // A sampled list may be recycled after the capture stops.
+        if !on() && self.key.load(Ordering::Relaxed) == 0 {
             return;
         }
         self.key.store(0, Ordering::Relaxed);
@@ -285,7 +288,7 @@ fn stamps(count: u32) -> Option<Stamps> {
 /// phase of the title's.
 #[inline(always)]
 pub(crate) fn mark(list: &HostList, what: u64, name: impl FnOnce() -> Cow<'static, str>) {
-    if !on() {
+    if !on() && !opt04::active() {
         return;
     }
     let scope = SCOPE.get();
@@ -312,7 +315,7 @@ fn marked(
     zones.key.store(key, Ordering::Relaxed);
     let mut m = zones.marks();
     if m.marks.is_empty() {
-        m.on = times() || larp_tracy::connected();
+        m.on = times() || opt04::active() || larp_tracy::connected();
         if m.on && m.stamps.is_none() {
             m.stamps = stamps(limit() as u32 + 2);
             m.on = m.stamps.is_some();
@@ -336,7 +339,8 @@ fn marked(
 /// At the close of `list`, behind everything recorded into it: the last
 /// timestamp, and all of them into the list's buffer.
 pub(crate) fn close(list: &HostList) {
-    if !on() {
+    // Resolve pending queries even if the timed interval just ended.
+    if !on() && list.zones.key.load(Ordering::Relaxed) == 0 {
         return;
     }
     close_on(&list.list, &list.zones);
@@ -736,7 +740,7 @@ fn row(queue: usize) -> Option<&'static larp_tracy::CardRow> {
 /// ran them: the list's zones, to the profiler. `sent`: how the list's
 /// submission was sent ([`sent_at`]).
 pub(crate) fn landed(queue: usize, list: &HostList, sent: Sending) {
-    if !on() {
+    if !on() && !opt04::active() {
         return;
     }
     landed_on(queue, &list.zones, sent);
@@ -751,6 +755,11 @@ fn landed_on(queue: usize, zones: &OnList, sent: Sending) {
     // SAFETY: the mapped buffer the list's run copied `closed` timestamps
     // into; the run is over.
     let t = unsafe { std::slice::from_raw_parts(stamps.at, m.closed + usize::from(m.probed)) };
+    if opt04::active() {
+        let n = opt04::complete_zones(m.marks.len(), limit());
+        sum(queue, &m.marks[..n], t);
+        return;
+    }
     if times() {
         sum(queue, &m.marks, t);
         // The list's end: its close, or behind the read-back a close that
@@ -1151,7 +1160,7 @@ pub(crate) fn program(stage: &str, hash: &str) -> Cow<'static, str> {
             .collect()
     });
     match names.get(hash) {
-        Some(name) if times() => Cow::Owned(format!("{name} [{stage} {hash}]")),
+        Some(name) if times() || opt04::active() => Cow::Owned(format!("{name} [{stage} {hash}]")),
         Some(name) => Cow::Owned(name.clone()),
         None => Cow::Owned(format!("{stage} {hash}")),
     }

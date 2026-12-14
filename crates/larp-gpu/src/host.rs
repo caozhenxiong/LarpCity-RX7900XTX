@@ -15018,6 +15018,10 @@ impl Meter {
     /// one time to the next.
     fn intervals_line(&mut self) {
         let mut times = std::mem::take(&mut self.intervals);
+        if crate::cardzones::opt04::requested() {
+            // The existing samples, in order. No per-frame I/O or new timer.
+            tracing::info!("Opt04 present_us {times:?}");
+        }
         if times.len() >= 2 {
             let mut steps: Vec<u32> = times.windows(2).map(|w| w[0].abs_diff(w[1])).collect();
             times.sort_unstable();
@@ -15369,6 +15373,7 @@ impl Meter {
             }
             crate::reflex::line();
             crate::cardzones::report();
+            crate::cardzones::opt04::after_report(draws, line_frames);
             crate::shadow::memory_line();
             crate::descriptor::fill_line();
             if let Some(report) = ON_EVERY_REPORT.get() {

@@ -18,6 +18,13 @@ use windows::core::PCSTR;
 use super::{Shader, Translated};
 use crate::host::host;
 
+#[path = "host/live.rs"]
+mod live;
+
+pub(super) fn shared_graphics_psos() -> u64 {
+    live::RELEASED.load(std::sync::atomic::Ordering::Relaxed)
+}
+
 #[cfg(test)]
 #[path = "host/tests.rs"]
 mod tests;
@@ -558,6 +565,8 @@ pub(crate) struct HostPipeline {
     /// A mesh pipeline (graphics without vertex input).
     pub(crate) mesh: bool,
     pub(crate) pso: ID3D12PipelineState,
+    /// Keeps the weak live-state entry available to other title pipelines.
+    _live_pso: Option<Arc<ID3D12PipelineState>>,
     pub(crate) root: ID3D12RootSignature,
     /// Vertex, then pixel stage, or the compute stage.
     pub(crate) stages: Vec<Stage>,
@@ -904,6 +913,7 @@ impl HostPipeline {
                 compute: true,
                 mesh: false,
                 pso,
+                _live_pso: None,
                 root,
                 stages: bound,
                 name: format!("{shaders:?}"),
@@ -939,6 +949,19 @@ impl HostPipeline {
         // The variant's sample mask: all enabled, the quad mask in its place.
         let sample_mask = if quad { u32::MAX } else { g.sample_mask };
         let state = if quad { format!("{} quad mask", g.describe()) } else { g.describe() };
+        // A blob name includes the graphics state as text. Exclude non-finite
+        // raster values, whose distinct NaN payloads have the same spelling.
+        // Captures and per-pipeline GPU timings distinguish the title names
+        // by the native object's address, so keep their objects separate.
+        let share_live = is_amd
+            && !crate::host::on_wine()
+            && !crate::cardzones::times()
+            && !crate::pix::capturing()
+            && !crate::pix::enabled()
+            && !crate::host::dred_on()
+            && g.rasterizer.DepthBiasClamp.is_finite()
+            && g.rasterizer.SlopeScaledDepthBias.is_finite();
+        let share = |pso, name| live::publish(&host.device, name, pso, share_live);
         if mesh.is_some() {
             // "triangles": the stream names its topology (`mesh_pipeline`).
             let name = super::blobs::name("mesh triangles", &root_blob, &[dxil(0), dxil(1)], &state);
@@ -957,10 +980,12 @@ impl HostPipeline {
             };
             tracing::trace!(?shaders, "host mesh pipeline: made");
             crate::host::name(&pso, || format!("{shaders:?}"));
+            let (pso, live_pso) = share(pso, name);
             return Some(HostPipeline {
                 compute: false,
                 mesh: true,
                 pso,
+                _live_pso: live_pso,
                 root,
                 stages: bound,
                 name: format!("{shaders:?}"),
@@ -1043,13 +1068,19 @@ impl HostPipeline {
         // Before the host compiles it: a crash in the driver's compiler
         // leaves this line without the "made" line after it.
         tracing::trace!(?shaders, "host pipeline: creating");
+        let mut made_name = String::new();
         let made = with_rect_fallback(
             rect_gs.is_some(),
             |with_gs| {
                 if !with_gs {
                     desc.GS = D3D12_SHADER_BYTECODE::default();
                 }
-                make(&desc, &name(rect_gs.as_ref().filter(|_| with_gs)))
+                let key = name(rect_gs.as_ref().filter(|_| with_gs));
+                let made = make(&desc, &key);
+                if made.is_ok() {
+                    made_name = key;
+                }
+                made
             },
             super::blobs::passed_over,
             || {
@@ -1074,6 +1105,7 @@ impl HostPipeline {
         };
         tracing::trace!(?shaders, "host pipeline: made");
         crate::host::name(&pso, || format!("{shaders:?}"));
+        let (pso, live_pso) = share(pso, made_name);
         tracing::trace!(
             ?shaders,
             depth = ?g.depth,
@@ -1088,6 +1120,7 @@ impl HostPipeline {
             compute: false,
             mesh: false,
             pso,
+            _live_pso: live_pso,
             root,
             stages: bound,
             name: format!("{shaders:?}"),

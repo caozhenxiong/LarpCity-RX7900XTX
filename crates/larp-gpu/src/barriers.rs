@@ -571,9 +571,11 @@ pub(crate) struct Read {
     /// Whether a kept entry orders execute-indirect after it
     /// ([`Global::orders_indirect`]).
     pub(crate) orders_indirect: bool,
-    /// Kept entries given the clamp's read ([`Read::widen`]).
+    /// Kept entries given the clamp's read ([`Read::keep`]).
+    #[cfg(feature = "diagnostics")]
     widened: u32,
-    /// Kept entries given any access ([`Read::host_access`]).
+    /// Kept entries given any access ([`Read::keep`]).
+    #[cfg(feature = "diagnostics")]
     any_access: u32,
     /// The call's texture entries as barriers on the host textures, in the
     /// title's order ([`Read::texture`]), and the host textures they
@@ -612,8 +614,6 @@ pub(crate) fn read(count: u32, groups: *const u8, read: &mut Read) {
     read.kept.clear();
     read.dropped = [0; 2];
     read.orders_indirect = false;
-    read.widened = 0;
-    read.any_access = 0;
     read.textures.clear();
     read.copies.clear();
     read.says.clear();
@@ -621,6 +621,8 @@ pub(crate) fn read(count: u32, groups: *const u8, read: &mut Read) {
     read.refused = 0;
     #[cfg(feature = "diagnostics")]
     {
+        read.widened = 0;
+        read.any_access = 0;
         read.told.clear();
         read.ranged_named.clear();
     }
@@ -712,40 +714,6 @@ pub(crate) fn read(count: u32, groups: *const u8, read: &mut Read) {
 }
 
 impl Read {
-    /// The kept entries that order execute-indirect after them also order
-    /// the clamp's read of the record, a compute shader's (`crate::indirect`)
-    /// that stands between them and the fetch: SyncAfter EXECUTE_INDIRECT gets
-    /// COMPUTE_SHADING, AccessAfter INDIRECT_ARGUMENT gets SHADER_RESOURCE.
-    /// (vkd3d-proton's mapping of the two has both already; D3D12 does not
-    /// promise it.)
-    fn widen(&mut self) {
-        for g in &mut self.kept {
-            let before = *g;
-            if g.sync[1] & SYNC_EXECUTE_INDIRECT != 0 {
-                g.sync[1] |= SYNC_COMPUTE_SHADING;
-            }
-            if g.access[1] & ACCESS_INDIRECT_ARGUMENT != 0 {
-                g.access[1] |= ACCESS_SHADER_RESOURCE;
-            }
-            self.widened += u32::from(*g != before);
-        }
-    }
-
-    /// The kept entries whose access pair D3D12 refuses in a global barrier
-    /// ([`Global::global_takes`]: the title states them of one buffer)
-    /// keep their syncs, which order, and name any access before and
-    /// after.
-    fn host_access(&mut self) {
-        for g in &mut self.kept {
-            if !g.global_takes() {
-                g.access = [ACCESS_COMMON, ACCESS_COMMON];
-                self.any_access += 1;
-            }
-        }
-        #[cfg(feature = "diagnostics")]
-        stats::add(stats::ANY_ACCESS, u64::from(self.any_access));
-    }
-
     /// One texture entry of a group, as a barrier on the texture's host
     /// texture (made now if it is not: the module's notes), with what it
     /// says to the list and to the texture's twin.
@@ -763,11 +731,13 @@ impl Read {
         }
         let depth_unordered = crate::resource::depth_and_unordered(resource);
         let [before, after] = [0, 1].map(|i| side(r.layout[i], r.access[i], r.sync[i], depth_unordered));
+        let resource = copy.texture.as_raw();
         let at = match self.copies.iter().position(|c| std::sync::Arc::ptr_eq(c, &copy)) {
             Some(at) => at,
             None => {
-                self.copies.push(copy.clone());
-                self.copies.len() - 1
+                let at = self.copies.len();
+                self.copies.push(copy);
+                at
             }
         };
         if let Some(twin) = twin {
@@ -787,15 +757,40 @@ impl Read {
             sync: [before.2, after.2],
             access: [before.1, after.1],
             layout: [before.0, after.0],
-            resource: copy.texture.as_raw(),
+            resource,
             sub: r.sub,
             flags: r.flags,
         });
         self.says.push((at, written_layout(r.layout[1])));
     }
 
-    fn keep(&mut self, g: Global) {
+    fn keep(&mut self, mut g: Global) {
+        // Order the clamp's compute read of the record as well as the
+        // execute-indirect fetch: vkd3d-proton's mapping does this already,
+        // but D3D12 does not promise it. Classify the title dependency
+        // before adding either scope or replacing access with common.
         self.orders_indirect |= g.orders_indirect();
+        #[cfg(feature = "diagnostics")]
+        let before = g;
+        if g.sync[1] & SYNC_EXECUTE_INDIRECT != 0 {
+            g.sync[1] |= SYNC_COMPUTE_SHADING;
+        }
+        if g.access[1] & ACCESS_INDIRECT_ARGUMENT != 0 {
+            g.access[1] |= ACCESS_SHADER_RESOURCE;
+        }
+        #[cfg(feature = "diagnostics")]
+        {
+            self.widened += u32::from(g != before);
+        }
+        // Accesses that would require a texture layout transition are not
+        // valid in a global barrier. Keep the scopes and use common access.
+        if !g.global_takes() {
+            g.access = [ACCESS_COMMON, ACCESS_COMMON];
+            #[cfg(feature = "diagnostics")]
+            {
+                self.any_access += 1;
+            }
+        }
         self.kept.push(g);
     }
 
@@ -1022,7 +1017,7 @@ fn record(list7: &ID3D12GraphicsCommandList7, globals: &[Global], textures: &[Te
 /// A title call `(count, groups)` on `list`: read, and recorded as one
 /// `Barrier` call of its buffer entries as global barriers (those
 /// ordering execute-indirect widened for the clamp's read,
-/// [`Read::widen`]) and its texture entries as texture barriers (nothing
+/// [`Read::keep`]) and its texture entries as texture barriers (nothing
 /// when no entry is left), with the copies of depth textures' twins ahead
 /// of and behind it ([`Read::twins`]). The list is told what the entries
 /// say of each texture (`HostList::stated`). Whether an entry orders
@@ -1033,8 +1028,8 @@ pub(crate) fn title_groups(list: &HostList, count: u32, groups: *const u8) -> bo
     }
     READ.with_borrow_mut(|read| {
         self::read(count, groups, read);
-        read.widen();
-        read.host_access();
+        #[cfg(feature = "diagnostics")]
+        stats::add(stats::ANY_ACCESS, u64::from(read.any_access));
         #[cfg(feature = "diagnostics")]
         list.note_op(|| {
             let recorded = if read.kept.is_empty() && read.textures.is_empty() {
@@ -1623,6 +1618,55 @@ pub(crate) mod stats {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn global_normalization_preserves_barrier_order_and_original_indirect_flag() {
+        let mut read = Read::default();
+        // The host falls back to common access, but this was not an
+        // indirect dependency in the title's original access pair.
+        read.take(Global {
+            sync: [SYNC_DEPTH_STENCIL, SYNC_EXECUTE_INDIRECT],
+            access: [ACCESS_DEPTH_STENCIL_WRITE, ACCESS_COPY_SOURCE],
+        });
+        assert!(!read.orders_indirect);
+
+        // The clamp reads this record as a shader resource. Check the
+        // widened access against the layouts, not the original pair.
+        read.take(Global {
+            sync: [SYNC_DEPTH_STENCIL, SYNC_EXECUTE_INDIRECT],
+            access: [ACCESS_DEPTH_STENCIL_WRITE, ACCESS_INDIRECT_ARGUMENT],
+        });
+        assert!(read.orders_indirect);
+        read.take(Global {
+            sync: [SYNC_COPY, SYNC_EXECUTE_INDIRECT],
+            access: [ACCESS_COPY_DEST, ACCESS_INDIRECT_ARGUMENT],
+        });
+        read.take(Global {
+            sync: [SYNC_NONE, SYNC_COPY],
+            access: [ACCESS_NO_ACCESS, ACCESS_COPY_DEST],
+        });
+        read.take(Global { sync: [u32::MAX, SYNC_COPY], access: [ACCESS_COMMON, ACCESS_COMMON] });
+
+        let common = Global {
+            sync: [SYNC_DEPTH_STENCIL, SYNC_EXECUTE_INDIRECT | SYNC_COMPUTE_SHADING],
+            access: [ACCESS_COMMON, ACCESS_COMMON],
+        };
+        assert_eq!(
+            read.kept,
+            [
+                common,
+                common,
+                Global {
+                    sync: [SYNC_COPY, SYNC_EXECUTE_INDIRECT | SYNC_COMPUTE_SHADING],
+                    access: [ACCESS_COPY_DEST, ACCESS_INDIRECT_ARGUMENT | ACCESS_SHADER_RESOURCE],
+                },
+                FULL,
+            ]
+        );
+        assert_eq!(read.dropped, [1, 0]);
+        #[cfg(feature = "diagnostics")]
+        assert_eq!((read.widened, read.any_access), (3, 2));
+    }
 
     #[test]
     fn sync_none_is_kept_only_with_no_access() {

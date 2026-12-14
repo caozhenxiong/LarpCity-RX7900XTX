@@ -555,6 +555,7 @@ fn apply_drawn_commit_guard(commit: &SystemCommit) {
             headroom_mib = commit.headroom() >> 20,
             floor_mib = DRAWN_LOW_COMMIT_HEADROOM_BYTES >> 20,
             resume_mib = DRAWN_RESUME_COMMIT_HEADROOM_BYTES >> 20,
+            shared_graphics_psos = super::host::shared_graphics_psos(),
             "pipelines: Windows commit headroom fell below 4 GiB; pausing drawn-pipeline and quad mask variant retention to avoid OOM until it is back to 6 GiB"
         );
     } else {
@@ -2026,6 +2027,7 @@ fn progress() {
                     tracing::info!(
                         made,
                         resident_graphics = KEPT_FOR_DRAWS.load(Ordering::Relaxed),
+                        shared_graphics_psos = super::host::shared_graphics_psos(),
                         loaded_with_blob = super::blobs::LOADED.load(Ordering::Relaxed),
                         skipped_with_blob = super::blobs::PASSED_OVER.load(Ordering::Relaxed),
                         created_without_blob = super::blobs::MADE.load(Ordering::Relaxed),

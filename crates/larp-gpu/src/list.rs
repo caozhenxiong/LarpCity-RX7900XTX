@@ -240,14 +240,16 @@ pub(crate) fn host_list<'a>(this: This) -> Option<&'a crate::host::HostList> {
 /// earlier parts (cut at its value writes and waits), then its current
 /// one. For a submission that runs them at once, which takes only lists
 /// without waits.
-pub(crate) fn host_lists_of<'a>(this: This) -> Vec<&'a crate::host::HostList> {
-    if this.is_null() {
-        return Vec::new();
-    }
-    // SAFETY: the title passes one of our lists, closed: nothing records
-    // into it.
-    let list = unsafe { &*this.cast::<List>() };
-    list.earlier.iter().map(|p| &p.host).chain(list.host.as_ref()).collect()
+pub(crate) fn host_lists_of<'a>(this: This) -> impl Iterator<Item = &'a crate::host::HostList> {
+    let (earlier, host) = if this.is_null() {
+        (&[][..], None)
+    } else {
+        // SAFETY: the title passes one of our lists, closed and kept alive
+        // while its parts are borrowed for this submission.
+        let list = unsafe { &*this.cast::<List>() };
+        (list.earlier.as_slice(), list.host.as_ref())
+    };
+    earlier.iter().map(|part| &part.host).chain(host)
 }
 
 /// Runs `f` on the host list and draw state of the title's list `this`, if it is one of
@@ -801,10 +803,13 @@ fn taking(list: &List, host: &crate::host::HostList) {
 /// writes ([`end_at_write`]) gives its parts in order, its upload memory and
 /// draw state going with the last.
 pub(crate) fn detach(lists: &[This]) -> (Vec<Detached>, Vec<usize>) {
-    let mut taken: Vec<Detached> = Vec::with_capacity(lists.len().min(64));
-    // The lists taken, with the places of their host lists in `taken`.
-    let mut seen: Vec<(This, std::ops::Range<usize>)> = Vec::with_capacity(lists.len().min(64));
-    let mut order = Vec::with_capacity(lists.len().min(64));
+    let capacity = lists.len().min(64);
+    let mut taken: Vec<Detached> = Vec::with_capacity(capacity);
+    // A single title list cannot repeat, even if it was cut into many parts.
+    let can_repeat = lists.len() > 1;
+    let mut seen: Vec<(This, std::ops::Range<usize>)> =
+        Vec::with_capacity(if can_repeat { capacity } else { 0 });
+    let mut order = Vec::with_capacity(capacity);
     for &this in lists {
         if this.is_null() {
             continue;
@@ -842,7 +847,9 @@ pub(crate) fn detach(lists: &[This]) -> (Vec<Detached>, Vec<usize>) {
         });
         let places = start..taken.len();
         order.extend(places.clone());
-        seen.push((this, places));
+        if can_repeat {
+            seen.push((this, places));
+        }
     }
     (taken, order)
 }
@@ -3004,6 +3011,29 @@ mod pix_table_tests {
             syncs: std::sync::atomic::AtomicU32::new(0),
             open_events: std::sync::Mutex::new(OpenEvents::default()),
         })
+    }
+
+    #[test]
+    fn host_list_iteration_keeps_all_parts_in_submission_order() {
+        assert_eq!(host_lists_of(std::ptr::null()).count(), 0);
+        let (tail, _) = mock_host_list();
+        let mut list = test_list(tail);
+        for _ in 0..2 {
+            let (host, _) = mock_host_list();
+            list.earlier.push(Part { waits: Vec::new(), host });
+        }
+        let this: This = std::ptr::from_ref(list.as_ref()).cast();
+        let submission: Vec<_> = [this, std::ptr::null(), this]
+            .into_iter()
+            .flat_map(host_lists_of)
+            .map(std::ptr::from_ref)
+            .collect();
+        let one_submission = [
+            std::ptr::from_ref(&list.earlier[0].host),
+            std::ptr::from_ref(&list.earlier[1].host),
+            std::ptr::from_ref(list.host.as_ref().unwrap()),
+        ];
+        assert_eq!(submission, one_submission.repeat(2));
     }
 
     fn marker(kind: EventKind, name: &str) -> DecodedMarker {
