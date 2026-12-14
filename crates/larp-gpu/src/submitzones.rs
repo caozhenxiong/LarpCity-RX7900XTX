@@ -207,7 +207,7 @@ pub(crate) mod peaks {
         Texture, Upload, Order, Submit, Join, Release,
     }
 
-    const NAMES: [&str; Phase::Release as usize + 1] = [
+    pub(crate) const NAMES: [&str; Phase::Release as usize + 1] = [
         "detach", "sweep", "lock", "plan", "blocked", "setup", "watch", "record", "flush",
         "snapshot", "texture", "upload", "order", "submit", "join", "release",
     ];
@@ -223,14 +223,21 @@ pub(crate) mod peaks {
 
     impl Clock {
         pub(crate) fn start() -> Self {
-            Self(crate::cardzones::times().then(Instant::now))
+            Self((crate::cardzones::times() || crate::cardzones::latency::enabled()).then(Instant::now))
         }
 
         #[inline]
         pub(crate) fn end(&mut self, stage: Phase) {
             if let Some(started) = &mut self.0 {
                 let now = Instant::now();
-                note(&MAX_US[stage as usize], now.duration_since(*started).as_micros() as u64);
+                let us = now.duration_since(*started).as_micros() as u64;
+                if crate::cardzones::latency::enabled() {
+                    if us >= 250 {
+                        crate::cardzones::latency::phase(stage as usize, us);
+                    }
+                } else {
+                    note(&MAX_US[stage as usize], us);
+                }
                 *started = now;
             }
         }

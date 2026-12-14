@@ -95,6 +95,7 @@
 //! close in [`PROBE_EVERY`] reads its timestamps back twice with a
 //! timestamp between, and the report scales what the first took.
 
+pub mod latency;
 pub(crate) mod sample;
 
 use crate::host::HostList;

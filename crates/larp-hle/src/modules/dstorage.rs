@@ -674,6 +674,8 @@ fn work(scheduler: &'static Scheduler) {
             continue;
         };
         drop(lanes);
+        let timing = larp_gpu::cardzones::latency::enabled()
+            .then(|| (job.queued.pending_us(), std::time::Instant::now()));
         stats::started(job.queued);
         let result = execute(&job.request, job.into.as_ref(), &mut scratch);
         // Release source staging budget before synchronous mip landing so another
@@ -694,7 +696,19 @@ fn work(scheduler: &'static Scheduler) {
         if let Some(into) = job.into.take() {
             larp_gpu::mips::landed(into, result.is_ok());
         }
-        stats::finished(&job.request, *result.as_ref().unwrap_or(&Served::Failed));
+        let served = *result.as_ref().unwrap_or(&Served::Failed);
+        stats::finished(&job.request, served);
+        if let Some((queued, start)) = timing {
+            let cached = matches!(served, Served::Stored);
+            let bytes = if cached {
+                job.request.destination_size
+            } else if job.request.options & MEMORY_SOURCE != 0 || result.is_err() {
+                0
+            } else {
+                job.request.source_size
+            };
+            larp_gpu::cardzones::latency::storage(u64::from(bytes), cached, queued, start.elapsed().as_micros() as u64);
+        }
         // Release the file handle before taking the scheduler lock and before
         // `Lanes::finish` publishes status completion.
         job.request.release_file();

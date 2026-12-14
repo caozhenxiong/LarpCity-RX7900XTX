@@ -69,6 +69,19 @@ const KEEP_FREE: u64 = 10 << 30;
 const LOOK_EVERY: u64 = 256 << 20;
 /// Largest thread-local read/write scratch buffer retained between requests.
 const SCRATCH_RETAIN_CAP: usize = 8 << 20;
+// On this catalog 17,027/17,114 payloads fit 1 MiB plus a small record header.
+// Keep the common buffers warm, even if a rare larger request intervenes.
+const COMPACT_CAP: usize = (1 << 20) + 4096;
+const COMPACT_QUEUE: u64 = 32 << 20;
+
+fn scratch_cap(pressure: bool) -> usize {
+    if pressure { COMPACT_CAP } else { SCRATCH_RETAIN_CAP }
+}
+
+fn optional_write_fits(pending: u64, bytes: u64, pressure: bool) -> bool {
+    let limit = if pressure { COMPACT_QUEUE } else { QUEUE_BYTES };
+    pending.checked_add(bytes).is_some_and(|total| total <= limit)
+}
 /// Payloads up to this size are merged with their record header into one write.
 const WRITE_MERGE_MAX: usize = 16 << 10;
 /// Records read per chunk when loading `index.bin` at startup (~64 KiB).
@@ -680,8 +693,32 @@ impl Reader {
         self.open.as_ref().map(|(_, file)| file)
     }
 
+    fn take_record(&mut self, need: usize, cap: usize) -> Vec<u8> {
+        // A one-off request must not consume the reusable block. Grow the
+        // common case in small page multiples: Vec::resize alone can double
+        // an almost large enough allocation for a handful of path bytes.
+        if self.scratch.capacity() > cap && need > cap {
+            larp_gpu::cardzones::latency::released(self.scratch.capacity() as u64);
+            self.scratch = Vec::new();
+        }
+        if need > cap {
+            return vec![0; need];
+        }
+        let mut buf = std::mem::take(&mut self.scratch);
+        if buf.len() < need {
+            if buf.capacity() < need {
+                buf.reserve_exact(need.next_multiple_of(4096).min(cap) - buf.len());
+            }
+            buf.resize(need, 0);
+        }
+        buf
+    }
+
     fn return_scratch(&mut self, buf: Vec<u8>) {
-        if buf.capacity() <= SCRATCH_RETAIN_CAP && buf.capacity() > self.scratch.capacity() {
+        let limit = scratch_cap(larp_gpu::stream_pressure());
+        if buf.capacity() > limit {
+            larp_gpu::cardzones::latency::released(buf.capacity() as u64);
+        } else if buf.capacity() > self.scratch.capacity() {
             self.scratch = buf;
         }
     }
@@ -778,14 +815,11 @@ impl Wanted<'_> {
         let need = loc.record_len() as usize;
         let (mut record, read) = READER.with(|cell| {
             let mut reader = cell.borrow_mut();
-            let mut record = std::mem::take(&mut reader.scratch);
+            let mut record = reader.take_record(need, scratch_cap(larp_gpu::stream_pressure()));
             let Some(file) = reader.file_for(&store.data) else {
                 reader.return_scratch(record);
                 return (Vec::new(), None);
             };
-            if record.len() < need {
-                record.resize(need, 0);
-            }
             let ok = read_all_at(file, &mut record[..need], loc.offset).is_ok();
             (record, Some(ok))
         });
@@ -818,7 +852,11 @@ impl Wanted<'_> {
             return None;
         }
         let n = bytes.len() as u64;
-        if PENDING.fetch_add(n, Relaxed) + n > QUEUE_BYTES {
+        let pressure = larp_gpu::stream_pressure();
+        if !optional_write_fits(PENDING.fetch_add(n, Relaxed), n, pressure) {
+            if pressure {
+                larp_gpu::cardzones::latency::deferred(n);
+            }
             PENDING.fetch_sub(n, Relaxed);
             DROPPED.fetch_add(1, Relaxed);
             return None;
@@ -1065,6 +1103,28 @@ mod tests {
         assert_eq!(reloaded_files.data_end, expected_data_end);
         assert_eq!(w_small.get_from(&reloaded).expect("reloaded small").bytes(), small.as_slice());
         assert_eq!(w_large.get_from(&reloaded).expect("reloaded large").bytes(), large.as_slice());
+    }
+
+    #[test]
+    fn opt12_storage_limits_apply_only_to_optional_work() {
+        assert!(optional_write_fits(0, QUEUE_BYTES, false));
+        assert!(!optional_write_fits(COMPACT_QUEUE, 1, true));
+        assert!(optional_write_fits(COMPACT_QUEUE - 1, 1, true));
+        assert!(!optional_write_fits(u64::MAX, 1, false));
+        let mut r = Reader::new();
+        let common = r.take_record((512 << 10) + 90, scratch_cap(true));
+        let addr = common.as_ptr();
+        r.return_scratch(common);
+        let large = r.take_record(COMPACT_CAP + 1, scratch_cap(true));
+        assert_eq!(large.len(), COMPACT_CAP + 1);
+        assert_eq!(r.scratch.as_ptr(), addr);
+        let again = r.take_record((512 << 10) + 130, scratch_cap(true));
+        assert_eq!(again.as_ptr(), addr);
+        assert!(again.len() >= (512 << 10) + 130 && again.capacity() <= COMPACT_CAP);
+        r.scratch = Vec::with_capacity(2 << 20);
+        let one_off = r.take_record(COMPACT_CAP + 1, COMPACT_CAP);
+        assert_eq!(one_off.len(), COMPACT_CAP + 1);
+        assert_eq!(r.scratch.capacity(), 0);
     }
 
     #[test]

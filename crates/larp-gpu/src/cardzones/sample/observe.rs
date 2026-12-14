@@ -133,6 +133,9 @@ pub(super) fn report(draws: f64, frames: f64, transition: bool) {
     let [globals, folded] = GLOBALS.each_ref().map(|v| v.swap(0, Relaxed));
     let [early, requests, bytes, lead, busy] = EARLY.each_ref().map(|v| v.swap(0, Relaxed));
     let [tiles, scoped, covered] = SCOPES.each_ref().map(|v| v.swap(0, Relaxed));
+    if super::opt13() {
+        crate::cardzones::latency::report(report);
+    }
     for (queue, s) in STATS.iter().enumerate() {
         let batches = s.batches.swap(0, Relaxed);
         let lists = s.lists.swap(0, Relaxed);

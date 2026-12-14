@@ -47,13 +47,17 @@ pub(super) use off::*;
 mod off {
     use super::{Phase, Served};
 
-    /// When a request or status entry was submitted (nothing kept).
+    /// Only the Opt13 trace needs queue age in a release build.
     #[derive(Clone, Copy)]
-    pub(crate) struct Stamp;
+    pub(crate) struct Stamp(Option<std::time::Instant>);
 
     impl Stamp {
         pub(crate) fn now() -> Stamp {
-            Stamp
+            Stamp(larp_gpu::cardzones::latency::enabled().then(std::time::Instant::now))
+        }
+
+        pub(crate) fn pending_us(self) -> u64 {
+            self.0.map_or(0, |v| v.elapsed().as_micros() as u64)
         }
     }
 
@@ -133,6 +137,12 @@ mod on {
         }
         NOW.set((next, Some(now)));
         phase
+    }
+
+    impl Stamp {
+        pub(crate) fn pending_us(self) -> u64 {
+            self.0.elapsed().as_micros() as u64
+        }
     }
 
     /// Runs `f` in `phase`; a phase inside it takes its own stretch.
