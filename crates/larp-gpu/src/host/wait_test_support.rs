@@ -112,7 +112,10 @@ fn sparse_unmap_waits_for_pieces_but_not_unrelated_uploads() {
     assert!(gate.is_closed(), "an unmap waited for an unrelated upload");
 
     host.behind_copies(crate::queues::GRAPHICS);
-    assert_eq!(host.copy_waited.lock().unwrap()[crate::queues::GRAPHICS], unrelated);
+    assert_eq!(
+        host.copy_waited.lock().unwrap()[crate::queues::GRAPHICS],
+        unrelated
+    );
     unsafe { host.queues[crate::queues::GRAPHICS].Signal(&progress, 4) }.unwrap();
     assert_eq!(unsafe { progress.GetCompletedValue() }, 3);
     drop(gate);
@@ -137,4 +140,48 @@ fn wait_for_marker(fence: &ID3D12Fence, value: u64) {
         );
         std::thread::sleep(Duration::from_millis(1));
     }
+}
+
+#[test]
+#[ignore = "RX 7900 XTX test alone with Opt44+45, hardware COPY and graphics queues"]
+fn opt45_distinct_piece_resources_keep_true_dependencies() {
+    let host = host().expect("D3D12");
+    assert!(crate::opt47::enabled(45));
+    let _submission = host.submitted.lock().unwrap();
+    let progress: ID3D12Fence =
+        unsafe { host.device.CreateFence(0, D3D12_FENCE_FLAG_NONE) }.unwrap();
+    // Use distinct synthetic resource keys with real queued fences. No title data or tile mutation.
+    let publish = |id| {
+        host.versions47
+            .lock()
+            .unwrap()
+            .record(&[(id, 0, 0, 0, 64, CopyClass::Pieces as usize)]);
+        host.copy_progress.sent(true);
+        host.signal_copies()
+    };
+    let first = publish(8);
+    let gate = QueueGate::on_queue(host, &host.copy_queue, Duration::from_secs(5));
+    let second = publish(9);
+    assert!(first < second);
+    host.scoped_tiles(true, &[8], |g| unsafe { g.Signal(&progress, 1) }.unwrap());
+    wait_for_marker(&progress, 1);
+    assert!(gate.is_closed());
+    assert_eq!(
+        host.copy_waited.lock().unwrap()[crate::queues::GRAPHICS],
+        first
+    );
+    host.scoped_tiles(true, &[8, 9], |g| {
+        unsafe { g.Signal(&progress, 2) }.unwrap()
+    });
+    assert_eq!(
+        host.copy_waited.lock().unwrap()[crate::queues::GRAPHICS],
+        second
+    );
+    assert_eq!(unsafe { progress.GetCompletedValue() }, 1);
+    drop(gate);
+    wait_for_marker(&progress, 2);
+    println!(
+        "Opt45 {} first={first} second={second} independent advanced, dependent blocked and resumed",
+        adapter_name(host)
+    );
 }

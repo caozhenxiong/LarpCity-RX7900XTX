@@ -15,6 +15,10 @@ pub(super) struct CopyFence {
 }
 
 impl CopyFence {
+    pub(super) fn last_sealed_piece(&self) -> Option<u64> {
+        (self.pending.load(Relaxed) == 0).then(|| self.pieces.load(Relaxed))
+    }
+
     /// All pending pieces must have been signalled. A later upload to
     /// non-reserved storage is irrelevant to unmapping reserved geometry.
     /// The ordinary list path still orders every upload before execution.

@@ -17,6 +17,9 @@ use std::collections::HashMap;
 use std::sync::{Arc, Mutex, OnceLock, Weak};
 
 const STRIDE: u64 = 8;
+// Trade breadth for a complete sequence in fewer frames. Do not turn a
+// truncated phase trace into a proof of independence, even within the frame.
+fn stride() -> u64 { if crate::opt47::enabled(44) { 32 } else { STRIDE } }
 const MAX_LIST: usize = 1024;
 const MAX_FRAME: usize = 32768;
 const MAX_SEGMENTS: usize = 96;
@@ -38,7 +41,7 @@ fn sampled_frame() -> Option<u64> {
         return None;
     }
     let frame = crate::frame::current();
-    (frame % STRIDE == 0).then_some(frame)
+    (frame % stride() == 0).then_some(frame)
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -117,7 +120,7 @@ impl Slot {
         {
             return;
         }
-        if r.events.len() >= MAX_LIST {
+        if r.events.len() >= if crate::opt47::enabled(44) { 16 * MAX_LIST } else { MAX_LIST } {
             r.skipped += 1;
             return;
         }
@@ -162,6 +165,9 @@ impl Slot {
 struct Node {
     phase: u32,
     queue: u8,
+    // One contiguous phase invocation in a submitted recording. A -> B -> A
+    // has three identities even within the same submission and queue.
+    invocation: u32,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, PartialOrd, Ord)]
@@ -211,9 +217,10 @@ impl Stats {
         self.hazards[hazard as usize] += 1;
         self.unmapped += u64::from(src.phase == 0 || dst.phase == 0);
         self.cross += u64::from(src.queue != dst.queue);
+        // Group after hazard classification to keep the report bounded.
         let edge = Edge {
-            src,
-            dst,
+            src: Node { invocation: 0, ..src },
+            dst: Node { invocation: 0, ..dst },
             kind,
             hazard,
         };
@@ -335,6 +342,7 @@ struct Window {
     frame: Option<u64>,
     partial: bool,
     accesses: usize,
+    invocation: u32,
     textures: HashMap<usize, (Weak<HostTexture>, History)>,
     buffers: HashMap<u64, Buffer>,
 }
@@ -361,17 +369,26 @@ impl Window {
             self.stats.frames += 1;
             self.partial = false;
             self.accesses = 0;
+            self.invocation = 0;
             self.textures.clear();
             self.buffers.clear();
         }
         self.stats.lists += 1;
+        let detailed = crate::opt47::enabled(44);
+        let limit = if detailed { MAX_FRAME * 4 } else { MAX_FRAME };
+        let mut phase = None;
         for event in r.events.drain(..) {
-            if self.accesses >= MAX_FRAME {
+            if self.accesses >= limit {
                 self.skip(1);
                 continue;
             }
             self.accesses += 1;
+            if detailed && phase != Some(event.phase) {
+                self.invocation += 1;
+                phase = Some(event.phase);
+            }
             let node = Node {
+                invocation: self.invocation,
                 phase: event.phase,
                 queue,
             };
@@ -407,7 +424,7 @@ impl Window {
         if r.skipped != 0 {
             self.skip(std::mem::take(&mut r.skipped));
             // A list was truncated. Stop this frame at the gap.
-            self.accesses = MAX_FRAME;
+            self.accesses = limit;
         }
     }
 }
@@ -439,8 +456,9 @@ pub(crate) fn report(report: u64) {
     let known = textures + buffers - unknown;
     let keys = edges.len();
     let shown = keys.min(TOP);
+    let stride = stride();
     tracing::info!(
-        "Opt40 graph report={report} frames={frames} lists={lists} textures={textures} buffers={buffers} unknown={unknown} skipped={skipped} raw={raw} war={war} waw={waw} cross={cross} keys={keys} shown={shown} known={known} intra={intra} unmapped={unmapped} overflow={overflow} dropped_edges={dropped_edges} stride={STRIDE}"
+        "Opt40 graph report={report} frames={frames} lists={lists} textures={textures} buffers={buffers} unknown={unknown} skipped={skipped} raw={raw} war={war} waw={waw} cross={cross} keys={keys} shown={shown} known={known} intra={intra} unmapped={unmapped} overflow={overflow} dropped_edges={dropped_edges} stride={stride}"
     );
     let mut ranked: Vec<_> = edges.into_iter().collect();
     ranked.sort_unstable_by_key(|(edge, n)| (std::cmp::Reverse(*n), *edge));
@@ -491,6 +509,17 @@ mod tests {
     }
 
     #[test]
+    fn opt44_same_phase_across_invocations_is_not_an_intra_pass_access() {
+        let mut stats = Stats::default();
+        let mut h = History::default();
+        let a = Node { phase: 3, queue: 0, invocation: 1 };
+        h.visit(&mut stats, a, Kind::Buffer, true);
+        h.visit(&mut stats, Node { invocation: 3, ..a }, Kind::Buffer, false);
+        assert_eq!(stats.intra, 0);
+        assert_eq!(stats.hazards, [1, 0, 0]);
+    }
+
+    #[test]
     fn buffer_intersections_are_half_open_and_do_not_alias_other_allocations() {
         let mut w = Window::default();
         submit(&mut w, 8, 0, vec![access(1, 1, true, 1024, 1056)]);
@@ -517,8 +546,8 @@ mod tests {
         assert_eq!(w.stats.hazards, [1, 0, 0]);
         assert_eq!(w.stats.cross, 1);
         let e = Edge {
-            src: Node { phase: 1, queue: 0 },
-            dst: Node { phase: 2, queue: 1 },
+            src: Node { phase: 1, queue: 0, invocation: 0 },
+            dst: Node { phase: 2, queue: 1, invocation: 0 },
             kind: Kind::Buffer,
             hazard: Hazard::Raw,
         };

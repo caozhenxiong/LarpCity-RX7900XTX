@@ -539,7 +539,14 @@ pub(crate) fn send(host: &crate::host::Host) {
         PENDING.store(!to_map.is_empty() || !idle.is_empty() || !dead.is_empty(), Ordering::Release);
     }
     if !unmaps.is_empty() {
-        host.tiles_send(true, |queue| update(queue, &mut unmaps));
+        // Resource identity is stable while Op owns the buffer. The registry
+        // has already released its lock. Include every resource in this call.
+        if crate::opt47::enabled(44) {
+            let resources: Vec<_> = unmaps.iter().map(|op| op.resource.as_raw() as usize).collect();
+            host.scoped_tiles(true, &resources, |queue| update(queue, &mut unmaps));
+        } else {
+            host.tiles_send(true, |queue| update(queue, &mut unmaps));
+        }
     }
     if !maps.is_empty() {
         host.tiles_send(false, |queue| update(queue, &mut maps));

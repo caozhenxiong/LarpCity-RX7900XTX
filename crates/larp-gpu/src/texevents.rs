@@ -1040,6 +1040,71 @@ fn make_upload(want: Want) -> Option<Made> {
     })
 }
 
+/// Coordinate just the mip workers that missed the current 32 MiB arena.
+/// A burst of workers used to each make a replacement, potentially also
+/// racing to allocate one 128 MiB upload heap per worker. Fast cuts,
+/// dedicated uploads and the submission thread's drains never wait here.
+/// Neither the queue nor the coordination mutex is held in the driver.
+#[derive(Default)]
+struct Refill {
+    busy: Mutex<bool>,
+    next: std::sync::Condvar,
+}
+
+struct Ticket<'a>(&'a Refill);
+
+impl Refill {
+    fn begin(&self) -> Ticket<'_> {
+        let busy = self.busy.lock().unwrap_or_else(|e| e.into_inner());
+        let mut busy = self.next.wait_while(busy, |taken| *taken).unwrap_or_else(|e| e.into_inner());
+        *busy = true;
+        Ticket(self)
+    }
+}
+
+impl Drop for Ticket<'_> {
+    fn drop(&mut self) {
+        *self.0.busy.lock().unwrap_or_else(|e| e.into_inner()) = false;
+        self.0.next.notify_one();
+    }
+}
+
+static REFILL: Refill = Refill { busy: Mutex::new(false), next: std::sync::Condvar::new() };
+static REFILLS: [AtomicU64; 6] = [const { AtomicU64::new(0) }; 6];
+
+pub(crate) fn upload_report() {
+    let [misses, coalesced, created, redundant, wait_us, make_us] = REFILLS.each_ref().map(|n| n.swap(0, Relaxed));
+    tracing::info!(
+        "Opt47 upload misses={misses} coalesced={coalesced} created={created} redundant={redundant} \
+         wait_us={wait_us} make_us={make_us}"
+    );
+}
+
+#[test]
+fn opt47_concurrent_mip_misses_recheck_before_refill() {
+    use std::sync::Barrier;
+    let gate = Refill::default();
+    let misses = Barrier::new(12);
+    let available = AtomicBool::new(false);
+    let creates = AtomicU64::new(0);
+    std::thread::scope(|s| {
+        for _ in 0..12 {
+            s.spawn(|| {
+                assert!(!available.load(Relaxed));
+                misses.wait();
+                let _ticket = gate.begin();
+                if !available.load(Relaxed) {
+                    creates.fetch_add(1, Relaxed);
+                    std::thread::yield_now();
+                    available.store(true, Relaxed);
+                }
+            });
+        }
+    });
+    assert_eq!(creates.load(Relaxed), 1);
+    assert!(!*gate.busy.lock().unwrap());
+}
+
 impl Queue {
     /// `len` bytes of upload memory on [`PLACEMENT`], cut from the arena, or
     /// what must be made first. `made`, memory made for an earlier `Want` of
@@ -1083,6 +1148,15 @@ impl Queue {
 /// room (another cut may have made one meanwhile; the spare is let go after
 /// the lock).
 fn upload_then<R>(len: u64, may: impl Fn(&Queue) -> bool, then: impl FnOnce(&mut Queue, Cut) -> R) -> Option<R> {
+    upload_impl(len, may, then, None)
+}
+
+fn upload_impl<R>(
+    len: u64,
+    may: impl Fn(&Queue) -> bool,
+    then: impl FnOnce(&mut Queue, Cut) -> R,
+    mut mip: Option<&mut crate::mips::Landing>,
+) -> Option<R> {
     let want = {
         let mut g = QUEUE.lock().unwrap_or_else(|e| e.into_inner());
         let q = g.get_or_insert_with(Queue::default);
@@ -1094,7 +1168,51 @@ fn upload_then<R>(len: u64, may: impl Fn(&Queue) -> bool, then: impl FnOnce(&mut
             Err(want) => want,
         }
     };
-    let made = make_upload(want)?;
+    let arena = matches!(want, Want::Arena);
+    let measure = arena && crate::opt47::enabled(41);
+    if measure {
+        REFILLS[0].fetch_add(1, Relaxed);
+    }
+    let _ticket = if arena && mip.is_some() && crate::opt47::enabled(42) {
+        // No MIPS or QUEUE guard is held here. Recheck while owning the
+        // refill ticket, including on the first arrival after a refill.
+        let start = measure.then(std::time::Instant::now);
+        let ticket = REFILL.begin();
+        if let Some(start) = start {
+            let us = start.elapsed().as_micros() as u64;
+            REFILLS[4].fetch_add(us, Relaxed);
+            if let Some(m) = mip.as_deref_mut() {
+                m.refill_wait_us = us;
+            }
+        }
+        let mut g = QUEUE.lock().unwrap_or_else(|e| e.into_inner());
+        let q = g.get_or_insert_with(Queue::default);
+        if !may(q) {
+            return None;
+        }
+        if let Ok((cut, _)) = q.cut(len, None) {
+            if measure {
+                REFILLS[1].fetch_add(1, Relaxed);
+            }
+            return Some(then(q, cut));
+        }
+        Some(ticket)
+    } else {
+        None
+    };
+    let start = (measure || (mip.is_some() && crate::opt47::enabled(41))).then(std::time::Instant::now);
+    let made = make_upload(want);
+    if let Some(start) = start {
+        let us = start.elapsed().as_micros() as u64;
+        if measure {
+            REFILLS[2].fetch_add(u64::from(made.is_some()), Relaxed);
+            REFILLS[5].fetch_add(us, Relaxed);
+        }
+        if let Some(m) = mip {
+            m.make_us = us;
+        }
+    }
+    let made = made?;
     let mut g = QUEUE.lock().unwrap_or_else(|e| e.into_inner());
     let q = g.get_or_insert_with(Queue::default);
     if !may(q) {
@@ -1105,6 +1223,10 @@ fn upload_then<R>(len: u64, may: impl Fn(&Queue) -> bool, then: impl FnOnce(&mut
     let (cut, spare) = q.cut(len, Some(made)).ok()?;
     let r = then(q, cut);
     drop(g);
+    drop(_ticket);
+    if measure && matches!(&spare, Some(Made::Arena(a)) if a.used == 0) {
+        REFILLS[3].fetch_add(1, Relaxed);
+    }
     drop(spare);
     Some(r)
 }
@@ -2624,8 +2746,8 @@ pub(crate) fn slots_showing_batch(addresses: &[u64]) -> Vec<u64> {
 
 /// `len` bytes of the upload memory the registry's copies are cut from: the
 /// buffer, the offset in it, where the CPU writes them (`crate::mips`).
-pub(crate) fn upload_memory(len: u64) -> Option<(ID3D12Resource, u64, *mut u8)> {
-    upload_then(len, |_| true, |_, cut| cut)
+pub(crate) fn upload_memory(len: u64, trace: &mut crate::mips::Landing) -> Option<(ID3D12Resource, u64, *mut u8)> {
+    upload_impl(len, |_| true, |_, cut| cut, Some(trace))
 }
 
 /// The memory `[start, start + len)` holds no texture any more: the entries

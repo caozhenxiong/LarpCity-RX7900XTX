@@ -136,7 +136,7 @@ pub(super) fn report(draws: f64, frames: f64, transition: bool) {
     let report = SERIES.fetch_add(1, Relaxed) + 1;
     let sampling = u8::from(super::active());
     let (n, total) = std::mem::take(&mut *CLOCK.lock().unwrap_or_else(|e| e.into_inner()));
-    let [idle, _, host_wait, ready, gfx_wait, async_wait] =
+    let [idle, behind, host_wait, ready, gfx_wait, async_wait] =
         total.map(|t| if n > 0. { t / n } else { f64::NAN });
     let tag = super::tag();
     let [globals, folded] = GLOBALS.each_ref().map(|v| v.swap(0, Relaxed));
@@ -146,6 +146,8 @@ pub(super) fn report(draws: f64, frames: f64, transition: bool) {
         crate::cardzones::latency::report(report);
         if tag == "Opt40" {
             crate::opt40::report(report);
+            crate::opt47::report(report, frames, draws, sampling, transition, behind);
+            crate::host::ready47::report(report);
             if sampling != 0 { crate::host::opt32::report(report); }
         }
         if matches!(tag, "Opt30" | "Opt40") {

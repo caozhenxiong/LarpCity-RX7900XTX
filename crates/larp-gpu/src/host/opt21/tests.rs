@@ -184,7 +184,40 @@ fn opt21_native_hash_and_fences_match_direct() {
             list.SetComputeRootUnorderedAccessView(3, scratch.GetGPUVirtualAddress());
             list.Dispatch(1, 1, 1);
             list.Close().unwrap();
-            if native {
+            // In the last round exercise the Opt46 split with a distinct
+            // upload and readback. Retain every object through the same
+            // graphics fence as the hash consumer below.
+            let mut independent = None;
+            if native && i == 3 {
+                let side_in = buffer(
+                    &device,
+                    D3D12_HEAP_TYPE_UPLOAD,
+                    D3D12_RESOURCE_STATE_GENERIC_READ,
+                );
+                let side_out = buffer(
+                    &device,
+                    D3D12_HEAP_TYPE_READBACK,
+                    D3D12_RESOURCE_STATE_COPY_DEST,
+                );
+                side_in
+                    .Map(
+                        0,
+                        Some(&D3D12_RANGE { Begin: 0, End: 0 }),
+                        Some(&mut mapped),
+                    )
+                    .unwrap();
+                std::ptr::write_bytes(mapped.cast::<u8>(), 0xa7, BYTES as usize);
+                side_in.Unmap(0, None);
+                let (a, l) = make_direct();
+                a.Reset().unwrap();
+                l.Reset(&a, None).unwrap();
+                l.CopyBufferRegion(&side_out, 0, &side_in, 0, BYTES);
+                l.Close().unwrap();
+                let token = lane.begin_group(&gfx, list, 1).unwrap();
+                gfx.ExecuteCommandLists(&[Some(l.cast().unwrap())]);
+                lane.join_group(&gfx, token).unwrap();
+                independent = Some((side_in, side_out, a, l));
+            } else if native {
                 lane.submit(&gfx, list, 1).unwrap();
             } else {
                 gfx.ExecuteCommandLists(&[Some(list.cast().unwrap())]);
@@ -206,6 +239,16 @@ fn opt21_native_hash_and_fences_match_direct() {
             assert_eq!(waited, WAIT_OBJECT_0);
             device.GetDeviceRemovedReason().unwrap();
             assert_eq!(done.GetCompletedValue(), value);
+            if let Some((_in, out, _a, _l)) = independent {
+                let range = D3D12_RANGE {
+                    Begin: 0,
+                    End: BYTES as usize,
+                };
+                out.Map(0, Some(&range), Some(&mut mapped)).unwrap();
+                let bytes = std::slice::from_raw_parts(mapped.cast::<u8>(), BYTES as usize);
+                assert!(bytes.iter().all(|&x| x == 0xa7));
+                out.Unmap(0, Some(&D3D12_RANGE { Begin: 0, End: 0 }));
+            }
             result
                 .Map(
                     0,
@@ -224,7 +267,7 @@ fn opt21_native_hash_and_fences_match_direct() {
         assert_eq!(answers[2], answers[3]);
         assert_ne!(answers[0], answers[2]);
         eprintln!(
-            "Opt21 on {}: COMPUTE and DIRECT hash readbacks matched: {answers:?}, debug layer = {}",
+            "Opt21/46 on {}: COMPUTE and DIRECT hash readbacks matched with an independent copy before join: {answers:?}, debug layer = {}",
             String::from_utf16_lossy(&desc.Description).trim_end_matches('\0'),
             info.is_some()
         );

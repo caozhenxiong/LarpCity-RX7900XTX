@@ -121,6 +121,7 @@ mod memory;
 mod shadow;
 mod safecopy;
 mod opt40;
+pub mod opt47;
 mod staging;
 #[cfg(feature = "diagnostics")]
 mod nullviews;

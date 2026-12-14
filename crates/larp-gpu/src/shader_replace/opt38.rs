@@ -1,13 +1,15 @@
-//! Opt38. Independently gated, additional RDNA 3 compute variants.
-//! These are compiler output, not manual replacements. Refuse them unless
-//! both modules match the exact audited pair. The translator cache is untouched.
+//! Independently gated RDNA 3 compute variants. These are compiler output,
+//! not manual replacements. Refuse them unless both modules match the
+//! exact audited pair. The translator cache is untouched.
 use super::HostShader;
 use std::path::{Path, PathBuf};
 use std::sync::OnceLock;
 use std::sync::atomic::Ordering::Relaxed;
 
 // Guest hash, BLAKE3 of translation, BLAKE3 of proven variant.
-const PAIRS: &[(&str, &str, &str)] = include!("opt38/pairs.rs");
+type Pair = (&'static str, &'static str, &'static str);
+const PAIRS: &[Pair] = include!("opt38/pairs.rs");
+const HOT: &[Pair] = include!("opt38/pairs47.rs");
 
 struct Variant {
     key: &'static str,
@@ -16,48 +18,94 @@ struct Variant {
     dxil: Vec<u8>,
 }
 
-static ACTIVE: OnceLock<Vec<Variant>> = OnceLock::new();
+struct Catalog {
+    number: u8,
+    pairs: &'static [Pair],
+    active: OnceLock<Vec<Variant>>,
+}
 
-pub(super) fn load(folder: &Path) {
-    if std::env::var("LARP_OPT38_DXIL").as_deref() != Ok("1") {
-        return;
-    }
-    ACTIVE.get_or_init(|| {
-        let mut out = Vec::new();
-        let native = std::env::var("LARP_NATIVE_SHADERS").unwrap_or_default();
-        for &(key, original, expected) in PAIRS {
-            if native.split_ascii_whitespace().any(|item| item == key) {
-                continue;
+static OPT38: Catalog = Catalog {
+    number: 38,
+    pairs: PAIRS,
+    active: OnceLock::new(),
+};
+static OPT47: Catalog = Catalog {
+    number: 47,
+    pairs: HOT,
+    active: OnceLock::new(),
+};
+
+impl Catalog {
+    fn load(&self, folder: &Path) {
+        self.active.get_or_init(|| {
+            let mut out = Vec::new();
+            let native = std::env::var("LARP_NATIVE_SHADERS").unwrap_or_default();
+            let dir = folder.join(format!("opt{}", self.number));
+            for &(key, original, expected) in self.pairs {
+                if native.split_ascii_whitespace().any(|item| item == key) {
+                    continue;
+                }
+                let path = dir.join(format!("{key}.compute.dxil"));
+                let Ok(dxil) = std::fs::read(&path) else {
+                    continue;
+                };
+                if blake3::hash(&dxil).to_hex().as_str() == expected {
+                    out.push(Variant {
+                        key,
+                        original,
+                        path,
+                        dxil,
+                    });
+                } else {
+                    tracing::warn!(
+                        key,
+                        "Opt{} variant digest mismatch, using original",
+                        self.number
+                    );
+                }
             }
-            let path = folder.join("opt38").join(format!("{key}.compute.dxil"));
-            let Ok(dxil) = std::fs::read(&path) else {
-                continue;
-            };
-            if blake3::hash(&dxil).to_hex().as_str() == expected {
-                out.push(Variant {
-                    key,
-                    original,
-                    path,
-                    dxil,
-                });
-            } else {
-                tracing::warn!(key, "Opt38 variant digest mismatch, using original");
+            tracing::info!(
+                "Opt{} validated={} expected={}",
+                self.number,
+                out.len(),
+                self.pairs.len()
+            );
+            out
+        });
+    }
+
+    fn find(&self, key: &str) -> Option<&Variant> {
+        let active = self.active.get()?;
+        let index = active.binary_search_by(|v| v.key.cmp(key)).ok()?;
+        Some(&active[index])
+    }
+
+    fn identify(&self, hash: &mut blake3::Hasher, domain: &[u8]) {
+        if let Some(variants) = self.active.get().filter(|v| !v.is_empty()) {
+            hash.update(domain);
+            for v in variants {
+                hash.update(v.key.as_bytes());
+                hash.update(v.original.as_bytes());
+                hash.update(blake3::hash(&v.dxil).as_bytes());
             }
         }
-        tracing::info!("Opt38 validated={} expected={}", out.len(), PAIRS.len());
-        out
-    });
+    }
+}
+
+pub(super) fn load(folder: &Path) {
+    if std::env::var("LARP_OPT38_DXIL").as_deref() == Ok("1") {
+        OPT38.load(folder);
+    }
+    // Folder discovery runs before device creation in offline warmup.
+    // Defer the adapter and runtime policy checks until shader selection.
+    if crate::opt47::requested(47) {
+        OPT47.load(folder);
+    }
 }
 
 pub(super) fn identify(hash: &mut blake3::Hasher) {
-    if let Some(variants) = ACTIVE.get().filter(|v| !v.is_empty()) {
-        hash.update(b"opt38-rdna3-address-v1");
-        for v in variants {
-            hash.update(v.key.as_bytes());
-            hash.update(v.original.as_bytes());
-            hash.update(blake3::hash(&v.dxil).as_bytes());
-        }
-    }
+    OPT38.identify(hash, b"opt38-rdna3-address-v1");
+    OPT47.identify(hash, b"opt47-rdna3-heavy-address-v1");
 }
 
 fn matches_original(variant: &Variant, bytes: &[u8], heap: u32, title: u32) -> bool {
@@ -68,9 +116,15 @@ pub(super) fn apply(key: &str, stage: &str, host: &mut HostShader) -> Option<&'s
     if stage != "compute" {
         return None;
     }
-    let active = ACTIVE.get()?;
-    let index = active.binary_search_by(|v| v.key.cmp(key)).ok()?;
-    let candidate = &active[index];
+    let (number, candidate) = if let Some(v) = OPT38.find(key) {
+        (OPT38.number, v)
+    } else {
+        let v = OPT47.find(key)?;
+        if !crate::opt47::enabled(47) {
+            return None;
+        }
+        (OPT47.number, v)
+    };
     if !matches_original(
         candidate,
         &host.dxil,
@@ -78,29 +132,59 @@ pub(super) fn apply(key: &str, stage: &str, host: &mut HostShader) -> Option<&'s
         larp_shader::emit::view_title_limit(),
     ) || !crate::host::host_if_initialized().is_some_and(|h| h.opt24_adapter())
     {
-        tracing::info!("Opt38 original retained hash={key} (adapter, heap or DXIL mismatch)");
+        tracing::info!("Opt{number} original retained hash={key} (adapter, heap or DXIL mismatch)");
         return None;
     }
     host.dxil.clone_from(&candidate.dxil);
     super::REPLACED.fetch_add(1, Relaxed);
-    tracing::info!("Opt38 active hash={key} metadata=preserved");
+    tracing::info!("Opt{number} active hash={key} metadata=preserved");
     Some(&candidate.path)
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
-    #[test]
-    fn opt38_table_sorted_and_valid() {
-        assert!(!PAIRS.is_empty());
-        assert!(PAIRS.windows(2).all(|v| v[0].0 < v[1].0));
-        for &(key, before, after) in PAIRS {
+
+    fn valid_table(pairs: &[Pair]) {
+        assert!(!pairs.is_empty());
+        assert!(pairs.windows(2).all(|v| v[0].0 < v[1].0));
+        for &(key, before, after) in pairs {
             assert_eq!(key.len(), 16);
             assert!(key.bytes().all(|b| b.is_ascii_hexdigit()));
             assert_ne!(before, after);
             assert!(blake3::Hash::from_hex(before).is_ok());
             assert!(blake3::Hash::from_hex(after).is_ok());
         }
+    }
+
+    #[test]
+    fn opt38_table_sorted_and_valid() {
+        valid_table(PAIRS);
+    }
+
+    #[test]
+    fn opt47_heavy_variants_do_not_override_opt38() {
+        valid_table(HOT);
+        for &(key, _, _) in HOT {
+            assert!(PAIRS.binary_search_by_key(&key, |v| v.0).is_err());
+        }
+    }
+
+    #[test]
+    fn opt47_missing_variants_do_not_invalidate_warm_manifest() {
+        let catalog = Catalog {
+            number: 47,
+            pairs: HOT,
+            active: OnceLock::new(),
+        };
+        let mut hash = blake3::Hasher::new();
+        let before = hash.finalize();
+        catalog.identify(&mut hash, b"test");
+        assert_eq!(before, hash.finalize());
+        catalog.active.get_or_init(Vec::new);
+        catalog.identify(&mut hash, b"test");
+        assert_eq!(before, hash.finalize());
+        assert!(catalog.find(HOT[0].0).is_none());
     }
 
     #[test]

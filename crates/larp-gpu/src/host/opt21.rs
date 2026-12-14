@@ -11,6 +11,11 @@ static SUBMITS: AtomicU64 = AtomicU64::new(0);
 static FALLBACKS: AtomicU64 = AtomicU64::new(0);
 static GROUPS: AtomicU64 = AtomicU64::new(0);
 
+/// Signal behind a complete upload+hash list. A single-use token keeps
+/// the deferred join attached to exactly the lane that produced it.
+#[must_use]
+pub(super) struct Completion(ID3D12Fence, u64);
+
 pub(super) struct Lane {
     queue: ID3D12CommandQueue,
     enter: ID3D12Fence,
@@ -108,6 +113,16 @@ impl Lane {
         list: &ID3D12GraphicsCommandList,
         groups: u64,
     ) -> Result<()> {
+        let token = self.begin_group(graphics, list, groups)?;
+        self.join_group(graphics, token)
+    }
+
+    pub(super) fn begin_group(
+        &mut self,
+        graphics: &ID3D12CommandQueue,
+        list: &ID3D12GraphicsCommandList,
+        groups: u64,
+    ) -> Result<Completion> {
         let value = self.sent + 1;
         let lists = [Some(list.cast::<ID3D12CommandList>()?)];
         // SAFETY: same device. Every wait has a preceding successful signal.
@@ -121,12 +136,21 @@ impl Lane {
             }
             self.queue.ExecuteCommandLists(&lists);
             self.queue.Signal(&self.exit, value)?;
-            graphics.Wait(&self.exit, value)?;
         }
         self.sent = value;
         SUBMITS.fetch_add(1, Relaxed);
         GROUPS.fetch_add(groups, Relaxed);
-        Ok(())
+        Ok(Completion(self.exit.clone(), value))
+    }
+
+    pub(super) fn join_group(
+        &self,
+        graphics: &ID3D12CommandQueue,
+        Completion(fence, value): Completion,
+    ) -> Result<()> {
+        debug_assert!(fence == self.exit && value == self.sent);
+        // SAFETY: begin_group has already issued the corresponding Signal.
+        unsafe { graphics.Wait(&fence, value) }
     }
 }
 

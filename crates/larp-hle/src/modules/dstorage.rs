@@ -731,14 +731,29 @@ fn work(scheduler: &'static Scheduler) {
         };
         let execution = timing.filter(|_| larp_gpu::cardzones::latency::asset_timing())
             .map(|(_, start)| start.elapsed().as_micros() as u64);
+        // Follow the same worker request through status publication. Keep
+        // the existing asset finish boundary so Opt40 traces are comparable.
+        let trace = execution.is_some() && larp_gpu::opt47::enabled(41);
+        let since_execute = || {
+            if let (true, Some((_, start)), Some(us)) = (trace, timing, execution) {
+                (start.elapsed().as_micros() as u64).saturating_sub(us)
+            } else {
+                0
+            }
+        };
+        let mut staging_wait_us = 0;
+        let mut staging_us = 0;
         // Release source staging budget before synchronous mip landing so another
         // queued read can enter staging without waiting on GPU upload scheduling.
         if matches!(job.into, Some(Destination::Buffer(_))) && job.staging > 0 {
             let mut lanes = scheduler.lock();
+            staging_wait_us = since_execute();
             lanes.release_staging(&mut job);
             if std::mem::take(&mut lanes.starved) {
                 scheduler.work.notify_all();
             }
+            drop(lanes);
+            staging_us = since_execute().saturating_sub(staging_wait_us);
         }
         // A read into a mip handle's transient buffer: its bytes are in
         // (or failed), and the buffer it completes is detiled and its copy
@@ -746,9 +761,17 @@ fn work(scheduler: &'static Scheduler) {
         // (`Lanes::finish`): a view the title writes after the status never
         // names a level whose copy is not queued. Its hold on the buffer's
         // memory goes with it.
-        if let Some(into) = job.into.take() {
-            larp_gpu::mips::landed(into, result.is_ok());
-        }
+        let landing = match job.into.take() {
+            Some(into @ Destination::Buffer(_)) if trace => {
+                Some(larp_gpu::mips::landed_timed(into, result.is_ok(), job.seq, since_execute()))
+            }
+            Some(into) => {
+                larp_gpu::mips::landed(into, result.is_ok());
+                None
+            }
+            None => None,
+        };
+        let mut finish_us = 0;
         let served = *result.as_ref().unwrap_or(&Served::Failed);
         stats::finished(&job.request, served);
         if let Some((queued, start)) = timing {
@@ -772,7 +795,8 @@ fn work(scheduler: &'static Scheduler) {
                 } else {
                     file_id(&job.request).map_or("", store::FileId::asset_path)
                 };
-                larp_gpu::cardzones::latency::asset(path, u64::from(bytes), cached, queued, us, elapsed.saturating_sub(us), ASSET_US.get());
+                finish_us = elapsed.saturating_sub(us);
+                larp_gpu::cardzones::latency::asset(path, u64::from(bytes), cached, queued, us, finish_us, ASSET_US.get());
             }
             larp_gpu::cardzones::latency::storage(u64::from(bytes), cached, queued, elapsed);
         }
@@ -782,12 +806,33 @@ fn work(scheduler: &'static Scheduler) {
         // Release the file handle before taking the scheduler lock and before
         // `Lanes::finish` publishes status completion.
         job.request.release_file();
+        let before_status = since_execute();
         lanes = scheduler.lock();
+        let acquired = since_execute();
         lanes.finish(&job, result.map(drop));
         if std::mem::take(&mut lanes.starved) {
             scheduler.work.notify_all();
         }
         scheduler.finished.notify_all();
+        let end = since_execute();
+        if end >= 10_000 && (landing.as_ref().is_some_and(|m| m.tracked) || larp_gpu::mips::claim_tail()) {
+            // Never format under the scheduler lock. All status writes and
+            // notifications above retain their original order.
+            drop(lanes);
+            let m = landing.unwrap_or_default();
+            tracing::info!(
+                "Opt47 stream_tail lane={} seq={} frame={} finish_us={finish_us} staging_wait_us={staging_wait_us} \
+                 staging_us={staging_us} first_wait_us={} first_hold_us={} detile_us={} upload_us={} \
+                 second_wait_us={} second_hold_us={} status_wait_us={} status_us={} post_us={} \
+                 refill_wait_us={} make_us={} handle={} change={} bytes={} queue_us={} execute_us={} tracked={}",
+                job.lane, job.seq, larp_gpu::frame::current(), m.first_wait_us, m.first_hold_us,
+                m.detile_us, m.upload_us, m.second_wait_us, m.second_hold_us,
+                acquired.saturating_sub(before_status), end.saturating_sub(acquired),
+                before_status.saturating_sub(finish_us), m.refill_wait_us, m.make_us, m.handle,
+                m.change, m.bytes, timing.map_or(0, |t| t.0), execution.unwrap_or_default(), u8::from(m.tracked),
+            );
+            lanes = scheduler.lock();
+        }
     }
 }
 

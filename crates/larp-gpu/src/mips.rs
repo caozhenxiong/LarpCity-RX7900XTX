@@ -235,6 +235,12 @@ use windows::Win32::Graphics::Direct3D12::*;
 use crate::descriptor::View;
 use crate::texevents::{Hosted, Shape};
 
+#[path = "stream47.rs"]
+mod stream47;
+pub use stream47::Landing;
+pub use stream47::claim_tail;
+pub(crate) use stream47::{BurstIndex, SlowUpload};
+
 /// The bit every handle has set and no address has.
 pub const HANDLE: u64 = 1 << 62;
 
@@ -521,7 +527,12 @@ static BUFFERS: AtomicU64 = AtomicU64::new(0);
 pub(crate) enum Op {
     /// Detiled levels into a change's texture: per subresource, the
     /// footprint of its bytes in `buffer`.
-    Upload { into: Arc<Hosted>, buffer: ID3D12Resource, copies: Vec<(u32, D3D12_PLACED_SUBRESOURCE_FOOTPRINT)> },
+    Upload {
+        into: Arc<Hosted>,
+        buffer: ID3D12Resource,
+        copies: Vec<(u32, D3D12_PLACED_SUBRESOURCE_FOOTPRINT)>,
+        slow: Option<Box<SlowUpload>>,
+    },
     /// Levels a change keeps, from the texture the handle showed into the
     /// change's: (source subresource, destination subresource).
     Copy { from: Arc<Hosted>, into: Arc<Hosted>, subresources: Vec<(u32, u32)> },
@@ -728,6 +739,10 @@ pub fn read_into(handle: u64, offset: u64, len: u64) -> *mut u8 {
     }
     add(READS, 1);
     add(READ_BYTES, len);
+    // Every branch allocates exactly len bytes. Zero them before taking
+    // MIPS so unrelated completions don't block on a large allocation.
+    // Registration and change selection still happen atomically under MIPS.
+    let prepared = crate::opt47::enabled(42).then(|| Memory::zeroed(len as usize));
     with_mips(|m| {
         let mut check = None;
         let change = match mip_record(m, handle) {
@@ -779,7 +794,7 @@ pub fn read_into(handle: u64, offset: u64, len: u64) -> *mut u8 {
                 }
             }
         };
-        let memory = Memory::zeroed(len as usize);
+        let memory = prepared.unwrap_or_else(|| Memory::zeroed(len as usize));
         let at = memory.at;
         m.buffers.insert(
             at as usize,
@@ -977,6 +992,17 @@ fn cover(landed: &mut BTreeMap<usize, usize>, from: usize, to: usize) -> (usize,
 /// queued, and the changes this completes are completed here. The request's
 /// hold on the buffer's memory goes at the end.
 pub fn landed(into: Destination, ok: bool) {
+    land(into, ok, &mut Landing::default());
+}
+
+/// Same publication order as `landed`, with wall times for the worker.
+pub fn landed_timed(into: Destination, ok: bool, seq: u64, pre_us: u64) -> Landing {
+    let mut trace = Landing { clock: Some(std::time::Instant::now()), seq, pre_us, ..Default::default() };
+    land(into, ok, &mut trace);
+    trace
+}
+
+fn land(into: Destination, ok: bool, trace: &mut Landing) {
     let Destination::Buffer(hold) = into else { return };
     if hold.len == 0 {
         return;
@@ -989,6 +1015,7 @@ pub fn landed(into: Destination, ok: bool) {
     }
     type Image = Option<(Option<larp_formats::texture::Layout>, u32)>;
     let complete = with_mips(|m| {
+        trace.first_wait_us = trace.elapsed();
         // The hold keeps the memory, so no other buffer starts at its
         // address: the entry there, if any, is the hold's buffer. None: every
         // byte of it had landed before, all this request's among them.
@@ -1001,6 +1028,9 @@ pub fn landed(into: Destination, ok: bool) {
             return None;
         };
         let size = b.memory.len;
+        trace.handle = b.handle;
+        trace.change = b.change.unwrap_or_default();
+        trace.bytes = size as u64;
         if from + len > size {
             // (Not by `destination`, which refuses it: its bytes are not
             // counted.)
@@ -1010,7 +1040,13 @@ pub fn landed(into: Destination, ok: bool) {
             });
             return None;
         }
-        let (added, twice) = cover(&mut b.landed, from, from + len);
+        // A first whole-buffer delivery is removed below immediately.
+        // Skip allocating a tree node that could never be inspected.
+        let (added, twice) = if from == 0 && len == size && b.covered == 0 && crate::opt47::enabled(42) {
+            (size, false)
+        } else {
+            cover(&mut b.landed, from, from + len)
+        };
         b.covered += added;
         b.failed |= !ok;
         if twice {
@@ -1054,6 +1090,8 @@ pub fn landed(into: Destination, ok: bool) {
         advance(&mut m.store, handle, r);
         None
     });
+    let before_detile = trace.elapsed();
+    trace.first_hold_us = before_detile.saturating_sub(trace.first_wait_us);
     let Some((b, work)) = complete else { return };
     let handle = b.handle;
     let shifted_image = |image: Image| match image {
@@ -1074,14 +1112,15 @@ pub fn landed(into: Destination, ok: bool) {
     let (id, d, shape, new, origin) = match work {
         Work::Check(check, image) => {
             let image = shifted_image(image);
-            let d = detile(&check.shape, &check.hosted, check.new, b.offset, bytes, false, image.as_ref(), DETILED_BYTES, true);
+            let d = detile(&check.shape, &check.hosted, check.new, b.offset, bytes, false, image.as_ref(), DETILED_BYTES, true, trace);
             // (Its upload is not queued: the found texture stays as it is.)
             compare(&check, handle, &d.hashes);
+            trace.detile_us = trace.elapsed().saturating_sub(before_detile + trace.upload_us);
             return;
         }
         Work::Change { id, shape, hosted, new, cpu, image, origin } => {
             let image = shifted_image(image);
-            let d = detile(&shape, &hosted, new, b.offset, bytes, cpu, image.as_ref(), DETILED_BYTES, kept_check());
+            let d = detile(&shape, &hosted, new, b.offset, bytes, cpu, image.as_ref(), DETILED_BYTES, kept_check(), trace);
             (id, d, shape, new, origin)
         }
     };
@@ -1107,10 +1146,16 @@ pub fn landed(into: Destination, ok: bool) {
     // to its memory with it, which the memory outlives while a request still
     // holds it.
     drop(b);
+    let before_publish = trace.elapsed();
+    trace.detile_us = before_publish.saturating_sub(before_detile + trace.upload_us);
     with_mips(|m| {
+        trace.second_wait_us = trace.elapsed().saturating_sub(before_publish);
         let Ok(r) = record_in(&mut m.slots, handle) else { return };
         // Queued under the handles' lock, before a completion it allows.
-        if let Some(upload) = d.upload {
+        if let Some(mut upload) = d.upload {
+            if let Op::Upload { slow, .. } = &mut upload {
+                *slow = trace.tag();
+            }
             queue([upload]);
         }
         for (slice, image) in d.cpu {
@@ -1125,6 +1170,7 @@ pub fn landed(into: Destination, ok: bool) {
         c.open -= 1;
         advance(&mut m.store, handle, r);
     });
+    trace.second_hold_us = trace.elapsed().saturating_sub(before_publish + trace.second_wait_us);
 }
 
 /// `D3D12_TEXTURE_DATA_PLACEMENT_ALIGNMENT`.
@@ -1271,6 +1317,7 @@ fn detile(
     image: Option<&(larp_formats::texture::Layout, u32)>,
     count: usize,
     hashes: bool,
+    trace: &mut Landing,
 ) -> Detiled {
     let _zone = larp_tracy::zone!("mips: detile a read");
     let mut d = Detiled {
@@ -1333,7 +1380,10 @@ fn detile(
     if parts.is_empty() {
         return d;
     }
-    let Some((buffer, at, data)) = crate::texevents::upload_memory(total) else {
+    let before_upload = trace.elapsed();
+    let upload = crate::texevents::upload_memory(total, trace);
+    trace.upload_us = trace.elapsed().saturating_sub(before_upload);
+    let Some((buffer, at, data)) = upload else {
         add(NO_UPLOAD, 1);
         return d;
     };
@@ -1385,7 +1435,7 @@ fn detile(
         }
     }
     if !copies.is_empty() {
-        d.upload = Some(Op::Upload { into: hosted.clone(), buffer, copies });
+        d.upload = Some(Op::Upload { into: hosted.clone(), buffer, copies, slow: None });
         d.base = data.wrapping_sub(at as usize).cast_const();
     }
     d
@@ -1591,6 +1641,7 @@ struct Stored {
 #[derive(Default)]
 struct Store {
     by_name: HashMap<Name, Stored>,
+    replay: stream47::Replay,
     /// The kept side, least recently kept first: by when, the name.
     kept: BTreeMap<u64, Name>,
     tick: u64,
@@ -1609,7 +1660,11 @@ impl Store {
     /// (texinfo `texinfo`, for the premise), now one of its users, with its
     /// hashes; none: not on the card (counted).
     fn find(&mut self, name: Name, key: &[u32; 14], texinfo: usize) -> Option<(Arc<Hosted>, Option<Arc<Hashes>>)> {
+        let replay = crate::opt47::enabled(41);
         let Some(s) = self.by_name.get_mut(&name) else {
+            if replay {
+                self.replay.lookup(name, key, None);
+            }
             add(NOT_FOUND, 1);
             return None;
         };
@@ -1624,6 +1679,9 @@ impl Store {
         if s.hosted.unmade() {
             add(NOT_FOUND, 1);
             return None;
+        }
+        if replay {
+            self.replay.lookup(name, key, Some(s.users == 0));
         }
         if s.users == 0 {
             self.kept.remove(&s.since);
@@ -1651,6 +1709,9 @@ impl Store {
             self.kept_bytes = self.kept_bytes.saturating_sub(s.bytes);
             add(SUPERSEDED, 1);
         }
+        if crate::opt47::enabled(41) {
+            self.replay.remove(name);
+        }
         self.by_name.insert(name, Stored { hosted: hosted.clone(), key, users: 1, since: 0, bytes: 0, hashes });
         true
     }
@@ -1672,6 +1733,9 @@ impl Store {
         (s.since, s.bytes) = (self.tick, bytes);
         self.kept.insert(self.tick, name);
         self.kept_bytes += bytes;
+        if crate::opt47::enabled(41) {
+            self.replay.release(name, s.key, bytes, self.tick);
+        }
         add(KEPT_ENTERED, 1);
         self.trim();
     }
@@ -1973,7 +2037,7 @@ pub fn hand_out_loaded(l: &Loaded) -> u64 {
     match (&shape, &hosted) {
         (Some(shape), Some(hosted)) if !bytes.is_empty() => {
             let mips = shape.layout().desc.mips;
-            let d = detile(shape, hosted, (0, mips), 0, bytes, false, None, LOADED_BYTES, false);
+            let d = detile(shape, hosted, (0, mips), 0, bytes, false, None, LOADED_BYTES, false, &mut Landing::default());
             let layout = shape.layout();
             let slices = if layout.desc.dimension == larp_formats::texture::Dimension::Tex3d { 1 } else { layout.slices };
             let missing = (mips * slices) as usize - d.done.len().min((mips * slices) as usize);
@@ -2700,6 +2764,16 @@ pub(crate) fn remade(n: u64) {
 /// premises found wrong since the start, when one of the counts moved since
 /// the line last said them.
 pub(crate) fn line(frames: f64) {
+    if crate::opt47::enabled(41) {
+        crate::texevents::upload_report();
+        stream47::report();
+        // A missed snapshot is harmless. Counters are cumulative. Never
+        // stall the frame waiting for a worker or format logs under MIPS.
+        let counts = MIPS.try_lock().ok().and_then(|m| m.as_ref().map(|m| m.store.replay.counts));
+        if let Some(counts) = counts {
+            counts.report();
+        }
+    }
     #[cfg(feature = "diagnostics")]
     {
         let c: [f64; COUNTS] = std::array::from_fn(|i| FRAME[i].swap(0, Relaxed) as f64 / frames);
