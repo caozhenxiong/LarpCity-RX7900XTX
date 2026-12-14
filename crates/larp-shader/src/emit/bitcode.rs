@@ -12,6 +12,9 @@ pub mod opt;
 pub(crate) mod opt03;
 pub(crate) mod opt09;
 pub(crate) mod opt10;
+pub(crate) mod opt15;
+pub(crate) mod opt16;
+pub(crate) mod opt_profile;
 mod pairs;
 
 /// Fast, deterministic non-cryptographic hasher (FxHash) for internal lookup

@@ -39,14 +39,14 @@ static SCOPES: [AtomicU64; 3] = [const { AtomicU64::new(0) }; 3];
 
 #[inline]
 pub(crate) fn copy_tiles_scope(global_skipped: bool) {
-    if super::opt13() {
+    if super::stream_enabled() {
         SCOPES[usize::from(global_skipped)].fetch_add(1, Relaxed);
     }
 }
 
 #[inline]
 pub(crate) fn async_covered() {
-    if super::opt13() {
+    if super::stream_enabled() {
         SCOPES[2].fetch_add(1, Relaxed);
     }
 }
@@ -133,7 +133,7 @@ pub(super) fn report(draws: f64, frames: f64, transition: bool) {
     let [globals, folded] = GLOBALS.each_ref().map(|v| v.swap(0, Relaxed));
     let [early, requests, bytes, lead, busy] = EARLY.each_ref().map(|v| v.swap(0, Relaxed));
     let [tiles, scoped, covered] = SCOPES.each_ref().map(|v| v.swap(0, Relaxed));
-    if super::opt13() {
+    if super::stream_enabled() {
         crate::cardzones::latency::report(report);
     }
     for (queue, s) in STATS.iter().enumerate() {

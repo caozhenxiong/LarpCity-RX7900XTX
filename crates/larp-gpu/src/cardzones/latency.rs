@@ -6,7 +6,7 @@ use std::sync::atomic::{AtomicU64, Ordering::Relaxed};
 
 #[inline]
 pub fn enabled() -> bool {
-    super::sample::opt13()
+    super::sample::stream_enabled()
 }
 
 static PHASE: AtomicU64 = AtomicU64::new(0);
@@ -80,8 +80,9 @@ pub(crate) fn present(index: usize, us: u32) {
         LONG.fetch_add(1, Relaxed);
         let sampling = u8::from(super::sample::active());
         let pressure = u8::from(crate::hostmem::pressure());
+        let tag = super::sample::tag();
         tracing::info!(
-            "Opt13 hitch idx={index} frame_us={us} sampling={sampling} phase={stage} phase_us={peak_us} \
+            "{tag} hitch idx={index} frame_us={us} sampling={sampling} phase={stage} phase_us={peak_us} \
              requests={requests} file_bytes={bytes} cached={cached} queue_us={queue} work_us={work} pressure={pressure}"
         );
     }
@@ -92,8 +93,9 @@ pub(super) fn report(seq: u64) {
     let long = LONG.swap(0, Relaxed);
     let skipped = THROTTLED.swap(0, Relaxed);
     let released = SAVED.swap(0, Relaxed);
+    let tag = super::sample::tag();
     tracing::info!(
-        "Opt13 stream report={seq} slow_frames={long} requests={requests} file_bytes={bytes} cached={cached} \
+        "{tag} stream report={seq} slow_frames={long} requests={requests} file_bytes={bytes} cached={cached} \
          skipped_cache_bytes={skipped} released_scratch_bytes={released}"
     );
 }

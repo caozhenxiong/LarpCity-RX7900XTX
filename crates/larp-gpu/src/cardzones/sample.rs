@@ -24,8 +24,8 @@ pub(crate) fn opt07() -> bool {
 }
 
 #[inline]
-pub(super) fn opt13() -> bool {
-    queue_tag() == Some("Opt13")
+pub(super) fn stream_enabled() -> bool {
+    matches!(queue_tag(), Some("Opt13" | "Opt16"))
 }
 
 fn queue_tag() -> Option<&'static str> {
@@ -36,6 +36,7 @@ fn queue_tag() -> Option<&'static str> {
             "opt07" => Some("Opt07"),
             "opt10" => Some("Opt10"),
             "opt13" => Some("Opt13"),
+            "opt16" => Some("Opt16"),
             _ => None,
         }
     })
@@ -65,6 +66,7 @@ fn schedule(value: &str) -> Option<(u8, u8)> {
         || v.eq_ignore_ascii_case("opt07")
         || v.eq_ignore_ascii_case("opt10")
         || v.eq_ignore_ascii_case("opt13")
+        || v.eq_ignore_ascii_case("opt16")
     {
         Some(OPT06)
     } else if v.eq_ignore_ascii_case("opt05") {
@@ -348,7 +350,7 @@ mod tests {
 
     #[test]
     fn no_menu_trigger_and_no_indefinite_wait_for_busy_scenes() {
-        for key in ["opt04", "opt05", "opt06", "opt07", "opt10", "opt13"] {
+        for key in ["opt04", "opt05", "opt06", "opt07", "opt10", "opt13", "opt16"] {
             let mode = schedule(key).unwrap();
             let mut run = Run::default();
             for _ in 0..100 {

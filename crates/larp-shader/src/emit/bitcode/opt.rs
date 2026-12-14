@@ -42,6 +42,9 @@
 
 use std::hash::{Hash, Hasher};
 
+#[path = "opt14.rs"]
+pub(crate) mod opt14;
+
 use super::{
     Attr, Bin, Cast, Const, Func, FxHashMap, FxHasher, Inst, MdDef, Module, Op, Term, Ty, TypeDef,
     V, for_each_operand, pred, successors,

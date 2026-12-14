@@ -426,6 +426,7 @@ fn translate_for_host(container: &[u8]) -> Result<HostShader, ShaderError> {
     let c = Container::parse(container)?;
     let _profile = bitcode::opt03::enter(&c);
     let _graphics_profile = bitcode::opt10::enter(&c);
+    let _opt_profile = bitcode::opt_profile::enter(&c);
     let native = translated_program(&c)?;
     let p = crate::spill::build(&native)?;
     // Host ray queries in place of listed structure walks ([`sites`]); as before if that
