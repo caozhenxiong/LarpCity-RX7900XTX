@@ -9,6 +9,8 @@
 //! title sets it.
 
 mod opt26;
+mod opt55;
+pub(crate) use opt55::report_opt55;
 
 use std::sync::Mutex;
 use std::sync::atomic::{AtomicU64, Ordering};
@@ -3763,7 +3765,13 @@ impl State {
                 self.input_copies.push((false, shadow, v.address, u64::from(v.size)));
             }
             let views = &views[..count];
-            if let Some(span)=self.sent_input.vertex_span(views,crate::opt40::batch()) {
+            // Sparse IA layouts need only the slots their elements actually read.
+            let span = if slots & slots.wrapping_add(1) != 0 && crate::opt55::enabled(55) {
+                self.sent_input.sparse_span(views, slots)
+            } else {
+                self.sent_input.vertex_span(views, crate::opt40::batch())
+            };
+            if let Some(span) = span {
                 // SAFETY: an open list; the views name live host buffers.
                 unsafe { l.IASetVertexBuffers(span.start as u32, Some(&views[span])) };
             } else {
@@ -4877,14 +4885,19 @@ impl State {
                         let mut base = 0;
                         while base < x {
                             self.sent.compute_word(list, param, dword, base);
-                            list.list.Dispatch((x - base).min(crate::indirect::PART), y, z);
+                            let width = (x - base).min(crate::indirect::PART);
+                            list.list.Dispatch(width, y, z);
+                            crate::cardzones::issued(list, self.host_pipeline, crate::cardzones::Call::Dispatch([width, y, z]));
                             base += crate::indirect::PART;
                         }
                         self.sent.compute_word(list, param, dword, 0);
                     }
                 }
                 // SAFETY: an open list with everything set.
-                _ => unsafe { list.list.Dispatch(x, y, z) },
+                _ => {
+                    unsafe { list.list.Dispatch(x, y, z) };
+                    crate::cardzones::issued(list, self.host_pipeline, crate::cardzones::Call::Dispatch([x, y, z]));
+                }
             }
         }
         #[cfg(feature = "diagnostics")]
@@ -5704,6 +5717,7 @@ impl State {
                     let recorded = self.record_before(list, false, || format!("mesh {x}"));
                     // SAFETY: an open list with everything set.
                     unsafe { l6.DispatchMesh(x, 1, 1) };
+                    crate::cardzones::issued(list, self.host_pipeline, crate::cardzones::Call::Mesh([x, 1, 1]));
                     #[cfg(feature = "diagnostics")]
                     crate::passrec::after(list, recorded);
                     #[cfg(feature = "diagnostics")]
@@ -7083,6 +7097,7 @@ impl State {
                 list.list
                     .DrawInstanced(count, instances, from, first_instance)
             };
+            crate::cardzones::issued(list, self.host_pipeline, crate::cardzones::Call::Draw);
             if hud.is_some() { scissors(list, &self.scissors); }
             if frontend.is_some() {
                 viewports(list, &self.viewports);
@@ -7383,6 +7398,7 @@ impl State {
                 list.list
                     .DrawIndexedInstanced(indices, instances, first, base, first_instance)
             };
+            crate::cardzones::issued(list, self.host_pipeline, crate::cardzones::Call::Draw);
             if hud.is_some() {
                 scissors(list, &self.scissors);
                 viewports(list, &self.viewports);
@@ -7606,6 +7622,7 @@ impl State {
                     self.sent.compute_word(list, param, dword, part * crate::indirect::PART);
                     let at = at + u64::from(part) * crate::indirect::PART_BYTES;
                     list.list.ExecuteIndirect(&signature, 1, bounded, at, None, 0);
+                    crate::cardzones::issued(list, self.host_pipeline, crate::cardzones::Call::Indirect);
                 }
                 self.sent.compute_word(list, param, dword, 0);
             } else {
@@ -7616,7 +7633,8 @@ impl State {
                     at,
                     counter.as_ref().map(|(s, _)| &s.buffer),
                     counter.as_ref().map_or(0, |(s, at)| s.offset(*at)),
-                )
+                );
+                crate::cardzones::issued(list, self.host_pipeline, crate::cardzones::Call::Indirect);
             }
         };
         #[cfg(feature = "diagnostics")]

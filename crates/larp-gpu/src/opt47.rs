@@ -181,6 +181,29 @@ impl Timeline {
         WAIT_MAX.fetch_max(wait, Relaxed);
         HOLD_MAX.fetch_max(hold, Relaxed);
         GAP_MAX.fetch_max(self.gap, Relaxed);
+        if crate::opt55::enabled(48) {
+            let event = crate::opt55::Tail {
+                id: self.id,
+                queue: self.queue,
+                frame: crate::frame::current(),
+                arrival: self.arrival,
+                wait,
+                hold,
+                prep: work[6],
+                order: work[7],
+                send: work[8],
+                release: work[9],
+                gap: self.gap,
+                before: self.before,
+                after: self.after,
+            };
+            crate::opt55::submitted(event);
+            if hold >= 5_000 || wait >= 2_000 || self.gap >= 50_000 {
+                TAILS.fetch_add(1, Relaxed);
+                crate::opt55::tail(event);
+            }
+            return;
+        }
         if (hold >= 5_000 || wait >= 2_000 || self.gap >= 50_000)
             && TAILS.fetch_add(1, Relaxed) < 24
         {
@@ -231,6 +254,9 @@ pub(crate) fn report(
         compute,
     ] = TOTAL.each_ref().map(|a| a.swap(0, Relaxed));
     let omitted = TAILS.swap(0, Relaxed).saturating_sub(24);
+    if crate::opt55::enabled(48) {
+        crate::opt55::flush(report);
+    }
     let (max_wait, max_hold, max_gap) = (
         WAIT_MAX.swap(0, Relaxed),
         HOLD_MAX.swap(0, Relaxed),

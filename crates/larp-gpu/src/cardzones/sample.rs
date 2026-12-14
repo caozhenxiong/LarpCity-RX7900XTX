@@ -29,7 +29,10 @@ pub(crate) fn opt07() -> bool {
 
 #[inline]
 pub(super) fn stream_enabled() -> bool {
-    matches!(queue_tag(), Some("Opt13" | "Opt16" | "Opt19" | "Opt25" | "Opt30" | "Opt40"))
+    matches!(
+        queue_tag(),
+        Some("Opt13" | "Opt16" | "Opt19" | "Opt25" | "Opt30" | "Opt40")
+    )
 }
 
 fn queue_tag() -> Option<&'static str> {
@@ -44,7 +47,7 @@ fn queue_tag() -> Option<&'static str> {
             "opt19" => Some("Opt19"),
             "opt25" => Some("Opt25"),
             "opt30" => Some("Opt30"),
-            "opt40" => Some("Opt40"),
+            "opt40" | "opt55" => Some("Opt40"),
             _ => None,
         }
     })
@@ -70,7 +73,11 @@ static ACTIVE: AtomicBool = AtomicBool::new(false);
 
 fn schedule(value: &str) -> Option<(u8, u8)> {
     let v = value.trim();
-    if v.eq_ignore_ascii_case("opt25") || v.eq_ignore_ascii_case("opt30") || v.eq_ignore_ascii_case("opt40") {
+    if v.eq_ignore_ascii_case("opt25")
+        || v.eq_ignore_ascii_case("opt30")
+        || v.eq_ignore_ascii_case("opt40")
+        || v.eq_ignore_ascii_case("opt55")
+    {
         Some(OPT25)
     } else if v.eq_ignore_ascii_case("opt19") {
         Some(OPT19)
@@ -121,6 +128,96 @@ struct Run {
     streak: u8,
     heavy: u8,
     done: bool,
+    trigger: Trigger,
+}
+
+// Burst sampling for standalone diagnostics only. A busy region arms
+// the detector. A short rolling majority rejects isolated I/O hitches.
+// Keep the first (partial) window for diagnosis but flag it as transitional.
+#[derive(Default)]
+struct Trigger {
+    history: u32,
+    armed: bool,
+    partial: bool,
+    remaining: u8,
+    bursts: u8,
+    cooldown: u8,
+    valid: u8,
+}
+
+impl Trigger {
+    fn present(&mut self, us: u32) -> bool {
+        if us >= 500_000 {
+            self.armed = false;
+            self.history = 0;
+        }
+        if !self.armed || self.remaining != 0 {
+            return false;
+        }
+        self.history = ((self.history << 1) | u32::from(us >= 40_000 && us < 100_000)) & 0xffff;
+        if self.history.count_ones() < 12 {
+            return false;
+        }
+        self.begin(true);
+        true
+    }
+
+    fn begin(&mut self, partial: bool) {
+        self.bursts += 1;
+        self.partial = partial;
+        self.remaining = 2 + u8::from(partial);
+        self.armed = false;
+        self.history = 0;
+    }
+
+    fn step(&mut self, draws: f64) -> Step {
+        if self.remaining != 0 {
+            self.remaining -= 1;
+            self.partial = false;
+            if self.remaining == 0 {
+                self.cooldown = 2;
+                return Step::Finish;
+            }
+            return Step::Read;
+        }
+        self.armed = false;
+        if self.cooldown > 0 {
+            self.cooldown -= 1;
+        } else if self.bursts < 3 && draws.is_finite() && draws >= 5000. {
+            self.valid = self.valid.saturating_add(1);
+            self.armed = self.valid >= 2;
+            // One representative sample on routes with no sustained dips.
+            if self.bursts == 0 && self.valid >= 9 && draws >= 9000. {
+                self.begin(false);
+                return Step::Begin;
+            }
+        }
+        if !self.armed {
+            self.history = 0;
+        }
+        Step::Idle
+    }
+}
+
+fn run() -> &'static std::sync::Mutex<Run> {
+    static RUN: OnceLock<std::sync::Mutex<Run>> = OnceLock::new();
+    RUN.get_or_init(Default::default)
+}
+
+pub(crate) fn present55(us: u32) {
+    if !requested() || active() {
+        return;
+    }
+    let mut state = run().lock().unwrap_or_else(|e| e.into_inner());
+    if state.trigger.present(us) {
+        tracing::info!(
+            "{} GPU sample begin after={} reason=sustained_slow partial=1 burst={}",
+            tag(),
+            state.trigger.valid,
+            state.trigger.bursts
+        );
+        ACTIVE.store(true, Ordering::Relaxed);
+    }
 }
 
 #[derive(Debug, PartialEq)]
@@ -135,15 +232,8 @@ enum Step {
 // change. Keep a single sampling schedule for the entire process.
 pub(crate) fn after_report(draws: f64, frames: f64, transition: bool) {
     if requested() {
-        static RUN: std::sync::Mutex<Run> = std::sync::Mutex::new(Run {
-            light: 0,
-            started: false,
-            sampled: 0,
-            streak: 0,
-            heavy: 0,
-            done: false,
-        });
-        RUN.lock()
+        run()
+            .lock()
             .unwrap_or_else(|e| e.into_inner())
             .report(draws, frames, transition);
     }
@@ -166,7 +256,11 @@ impl Run {
         let n = draws.round_ties_even();
         let heavy = n.is_finite() && n >= 9_000.0;
         let adaptive = matches!((early, latest), OPT06 | OPT19 | OPT25);
-        let streak = if matches!((early, latest), OPT19 | OPT25) { 2 } else { STREAK };
+        let streak = if matches!((early, latest), OPT19 | OPT25) {
+            2
+        } else {
+            STREAK
+        };
         if !self.started {
             self.streak = if heavy { self.streak + 1 } else { 0 };
             if n.is_finite() && n >= 5_000.0 {
@@ -198,7 +292,27 @@ impl Run {
         if opt07() {
             observe::report(draws, frames, transition);
         }
-        let step = self.step(if transition { 0.0 } else { draws }, schedule);
+        let load = if transition { 0.0 } else { draws };
+        static STANDALONE: OnceLock<bool> = OnceLock::new();
+        let standalone = *STANDALONE.get_or_init(|| {
+            std::env::var("LARP_CARD_TIMES").is_ok_and(|s| s.eq_ignore_ascii_case("opt55"))
+        });
+        let (step, transition) = if standalone {
+            if !crate::opt55::enabled(48) || !crate::opt55::diagnose() {
+                // Preserve the queue and present records, never inject timestamps.
+                return;
+            }
+            let partial = self.trigger.partial;
+            let step = self.trigger.step(load);
+            self.light = self.trigger.valid;
+            if matches!(step, Step::Read | Step::Finish) {
+                self.sampled += 1;
+                self.heavy += u8::from(!partial && load >= 9000.);
+            }
+            (step, transition || partial)
+        } else {
+            (self.step(load, schedule), transition)
+        };
         match step {
             Step::Idle => return,
             Step::Begin => {
@@ -294,6 +408,44 @@ impl Run {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn opt48_sustained_slow_capture_is_bounded_and_can_rearm() {
+        let mut t = Trigger::default();
+        for _ in 0..3 {
+            for _ in 0..4 {
+                assert_eq!(t.step(9200.), Step::Idle);
+            }
+            assert!(!t.present(110_000));
+            for _ in 0..11 {
+                assert!(!t.present(43_000));
+            }
+            assert!(t.present(41_000));
+            assert!(t.partial);
+            assert_eq!(t.step(9100.), Step::Read);
+            assert!(!t.partial);
+            assert_eq!(t.step(9100.), Step::Read);
+            assert_eq!(t.step(9100.), Step::Finish);
+        }
+        for _ in 0..100 {
+            assert_eq!(t.step(9600.), Step::Idle);
+            assert!(!t.present(45_000));
+        }
+    }
+
+    #[test]
+    fn opt48_loading_disarms_and_fallback_captures_full_reports() {
+        let mut t = Trigger::default();
+        for _ in 0..8 {
+            assert_eq!(t.step(9200.), Step::Idle);
+        }
+        assert!(!t.present(970_000));
+        assert!(!(0..40).any(|_| t.present(42_000)));
+        assert_eq!(t.step(9500.), Step::Begin);
+        assert!(!t.partial);
+        assert_eq!(t.step(9500.), Step::Read);
+        assert_eq!(t.step(9500.), Step::Finish);
+    }
+
     #[test]
     fn mode_is_distinct_from_continuous_and_disabled_modes() {
         assert_eq!(schedule("  Opt04 "), Some((46, 46)));
@@ -397,7 +549,10 @@ mod tests {
 
     #[test]
     fn no_menu_trigger_and_no_indefinite_wait_for_busy_scenes() {
-        for key in ["opt04", "opt05", "opt06", "opt07", "opt10", "opt13", "opt16", "opt19", "opt25", "opt30", "opt40"] {
+        for key in [
+            "opt04", "opt05", "opt06", "opt07", "opt10", "opt13", "opt16", "opt19", "opt25",
+            "opt30", "opt40",
+        ] {
             let mode = schedule(key).unwrap();
             let mut run = Run::default();
             for _ in 0..100 {

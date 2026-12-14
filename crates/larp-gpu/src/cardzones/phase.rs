@@ -7,6 +7,10 @@ use super::WorkTicks;
 use std::cell::Cell;
 use std::sync::OnceLock;
 
+mod joint;
+pub(crate) use joint::Call;
+pub(super) use joint::{Calls, stage_key};
+
 /// This opt-in can be retired once the first traces establish stage coverage.
 pub fn phases_requested() -> bool {
     static REQUESTED: OnceLock<bool> = OnceLock::new();
@@ -67,12 +71,12 @@ fn token(label: &str) -> String {
         .to_ascii_lowercase()
 }
 
-/// Size bounded by the hook's fixed 256-entry name table. One allocation
-/// per active queue per reporting window, no new per-mark storage.
+/// Fixed name table with an optional bounded diagnostic breakdown.
 pub(super) struct Bins {
     rows: Vec<Row>,
     previous: Option<&'static str>,
     index: usize,
+    joint: Option<joint::Joint>,
 }
 
 impl Default for Bins {
@@ -81,13 +85,25 @@ impl Default for Bins {
             rows: (0..256).map(|_| Row::default()).collect(),
             previous: None,
             index: 0,
+            joint: crate::opt55::enabled(54).then(joint::Joint::default),
         }
     }
 }
 
 impl Bins {
-    #[inline]
+    #[cfg(test)]
     pub(super) fn add(&mut self, scope: Option<&'static str>, program: &str, ticks: u64) {
+        self.add_mark(scope, program, ticks, &Calls::default());
+    }
+
+    #[inline]
+    pub(super) fn add_mark(
+        &mut self,
+        scope: Option<&'static str>,
+        program: &str,
+        ticks: u64,
+        calls: &Calls,
+    ) {
         let key = |s: &'static str| (s.as_ptr(), s.len());
         if self.previous.map(key) != scope.map(key) {
             self.previous = scope;
@@ -99,10 +115,16 @@ impl Bins {
         row.count += 1;
         row.ticks += ticks;
         row.work.record(program, ticks);
+        if let Some(joint) = &mut self.joint {
+            joint.add(self.index as u8, program, ticks, calls);
+        }
     }
 
     pub(super) fn emit(self, window: u8, queue: usize, scale: f64) {
         let ms = |ticks: u64| ticks as f64 * scale;
+        if let Some(joint) = self.joint {
+            joint.emit(window, queue, scale);
+        }
         for (id, row) in self.rows.into_iter().enumerate() {
             if row.count == 0 {
                 continue;

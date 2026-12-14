@@ -198,6 +198,27 @@ struct Stamps {
 struct Mark {
     scope: Option<&'static str>,
     name: Cow<'static, str>,
+    calls: phase::Calls,
+}
+
+pub(crate) use phase::Call;
+
+/// Annotate existing timestamp intervals only. A pass that changed the
+/// mark during setup cannot be attributed to the preceding PSO.
+#[inline]
+pub(crate) fn issued(list: &HostList, pso: usize, call: Call) {
+    if !sample::active() || !crate::opt55::enabled(54) || pso == 0 {
+        return;
+    }
+    let mut marks = list.zones.marks();
+    if !marks.on || marks.cut {
+        return;
+    }
+    let Some(last) = marks.marks.last_mut() else { return };
+    let key = ((pso as u64) ^ last.scope.map_or(0, |s| (s.as_ptr() as u64).rotate_left(32))) | 1;
+    if list.zones.key.load(Ordering::Relaxed) == key {
+        last.calls.note(pso, call);
+    }
 }
 
 #[derive(Default)]
@@ -377,7 +398,7 @@ fn marked(
     };
     // SAFETY: an open list and its own heap, with a slot reserved for close.
     unsafe { list.EndQuery(&page.heap, D3D12_QUERY_TYPE_TIMESTAMP, at) };
-    m.marks.push(Mark { scope, name });
+    m.marks.push(Mark { scope, name, calls: phase::Calls::default() });
 }
 
 /// At the close of `list`, behind everything recorded into it: the last
@@ -920,7 +941,7 @@ fn sum(queue: usize, marks: &[Mark], t: &[u64]) {
     for (k, mark) in marks.iter().enumerate() {
         let ticks = t[k + 1].saturating_sub(t[k]);
         if let Some(bins) = phases.as_mut() {
-            bins.add(mark.scope, &mark.name, ticks);
+            bins.add_mark(mark.scope, &mark.name, ticks, &mark.calls);
         }
         let s = match sums.get_mut(mark.name.as_ref()) {
             Some(s) => s,

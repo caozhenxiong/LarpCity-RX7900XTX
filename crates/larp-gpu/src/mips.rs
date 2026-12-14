@@ -530,6 +530,7 @@ pub(crate) enum Op {
     Upload {
         into: Arc<Hosted>,
         buffer: ID3D12Resource,
+        lease: Option<crate::texevents::PageLease>,
         copies: Vec<(u32, D3D12_PLACED_SUBRESOURCE_FOOTPRINT)>,
         slow: Option<Box<SlowUpload>>,
     },
@@ -1112,7 +1113,7 @@ fn land(into: Destination, ok: bool, trace: &mut Landing) {
     let (id, d, shape, new, origin) = match work {
         Work::Check(check, image) => {
             let image = shifted_image(image);
-            let d = detile(&check.shape, &check.hosted, check.new, b.offset, bytes, false, image.as_ref(), DETILED_BYTES, true, trace);
+            let d = detile(&check.shape, &check.hosted, check.new, b.offset, bytes, false, image.as_ref(), DETILED_BYTES, true, false, trace);
             // (Its upload is not queued: the found texture stays as it is.)
             compare(&check, handle, &d.hashes);
             trace.detile_us = trace.elapsed().saturating_sub(before_detile + trace.upload_us);
@@ -1120,7 +1121,7 @@ fn land(into: Destination, ok: bool, trace: &mut Landing) {
         }
         Work::Change { id, shape, hosted, new, cpu, image, origin } => {
             let image = shifted_image(image);
-            let d = detile(&shape, &hosted, new, b.offset, bytes, cpu, image.as_ref(), DETILED_BYTES, kept_check(), trace);
+            let d = detile(&shape, &hosted, new, b.offset, bytes, cpu, image.as_ref(), DETILED_BYTES, kept_check(), true, trace);
             (id, d, shape, new, origin)
         }
     };
@@ -1317,6 +1318,7 @@ fn detile(
     image: Option<&(larp_formats::texture::Layout, u32)>,
     count: usize,
     hashes: bool,
+    change: bool,
     trace: &mut Landing,
 ) -> Detiled {
     let _zone = larp_tracy::zone!("mips: detile a read");
@@ -1381,9 +1383,11 @@ fn detile(
         return d;
     }
     let before_upload = trace.elapsed();
-    let upload = crate::texevents::upload_memory(total, trace);
+    // Only ordinary changes. A loaded handle's Unsent permits later CPU
+    // reads of the mapping and therefore stays on the previous path.
+    let upload = crate::texevents::upload_memory(total, trace, change);
     trace.upload_us = trace.elapsed().saturating_sub(before_upload);
-    let Some((buffer, at, data)) = upload else {
+    let Some(((buffer, at, data), lease)) = upload else {
         add(NO_UPLOAD, 1);
         return d;
     };
@@ -1435,7 +1439,7 @@ fn detile(
         }
     }
     if !copies.is_empty() {
-        d.upload = Some(Op::Upload { into: hosted.clone(), buffer, copies, slow: None });
+        d.upload = Some(Op::Upload { into: hosted.clone(), buffer, copies, slow: None, lease });
         d.base = data.wrapping_sub(at as usize).cast_const();
     }
     d
@@ -1636,12 +1640,39 @@ struct Stored {
     hashes: Option<Arc<Hashes>>,
 }
 
+// Updated inside the existing store lock. No replay tables or new lookup.
+#[derive(Default, Clone, Copy)]
+struct ActualCache {
+    asked: u64,
+    live: u64,
+    kept: u64,
+    bytes: u64,
+    evicted: u64,
+}
+
+fn simulate() -> bool {
+    crate::opt47::enabled(41) && (!crate::opt55::enabled(48) || crate::opt55::diagnose())
+}
+
+pub(crate) fn report55(report: u64) {
+    let snapshot = MIPS.try_lock().ok().and_then(|m| {
+        m.as_ref().map(|m| (m.store.real, m.store.kept_bytes, m.store.limit))
+    });
+    if let Some((a, retained, limit)) = snapshot {
+        tracing::info!("Opt55 cache report={report} asked={} live={} kept={} hit_bytes={} evicted={} retained={retained} limit={limit} pressure={} simulated={}",
+            a.asked, a.live, a.kept, a.bytes, a.evicted, u8::from(crate::hostmem::pressure()), u8::from(simulate()));
+    } else {
+        tracing::info!("Opt55 cache_missed report={report}");
+    }
+}
+
 /// Every complete mip texture on the card by its name (module comment,
 /// "Kept textures"). Under the handles' lock.
 #[derive(Default)]
 struct Store {
     by_name: HashMap<Name, Stored>,
     replay: stream47::Replay,
+    real: ActualCache,
     /// The kept side, least recently kept first: by when, the name.
     kept: BTreeMap<u64, Name>,
     tick: u64,
@@ -1660,7 +1691,11 @@ impl Store {
     /// (texinfo `texinfo`, for the premise), now one of its users, with its
     /// hashes; none: not on the card (counted).
     fn find(&mut self, name: Name, key: &[u32; 14], texinfo: usize) -> Option<(Arc<Hosted>, Option<Arc<Hashes>>)> {
-        let replay = crate::opt47::enabled(41);
+        let replay = simulate();
+        let count = crate::opt55::enabled(48);
+        if count {
+            self.real.asked += 1;
+        }
         let Some(s) = self.by_name.get_mut(&name) else {
             if replay {
                 self.replay.lookup(name, key, None);
@@ -1682,6 +1717,14 @@ impl Store {
         }
         if replay {
             self.replay.lookup(name, key, Some(s.users == 0));
+        }
+        if count {
+            if s.users == 0 {
+                self.real.kept += 1;
+                self.real.bytes += s.bytes;
+            } else {
+                self.real.live += 1;
+            }
         }
         if s.users == 0 {
             self.kept.remove(&s.since);
@@ -1709,7 +1752,7 @@ impl Store {
             self.kept_bytes = self.kept_bytes.saturating_sub(s.bytes);
             add(SUPERSEDED, 1);
         }
-        if crate::opt47::enabled(41) {
+        if simulate() {
             self.replay.remove(name);
         }
         self.by_name.insert(name, Stored { hosted: hosted.clone(), key, users: 1, since: 0, bytes: 0, hashes });
@@ -1733,7 +1776,7 @@ impl Store {
         (s.since, s.bytes) = (self.tick, bytes);
         self.kept.insert(self.tick, name);
         self.kept_bytes += bytes;
-        if crate::opt47::enabled(41) {
+        if simulate() {
             self.replay.release(name, s.key, bytes, self.tick);
         }
         add(KEPT_ENTERED, 1);
@@ -1763,11 +1806,17 @@ impl Store {
                 "the system reports no budget for the card's memory: nothing is kept, or up to LARP_KEPT_MIPS_MB if set"
                     .into()
             });
-            self.limit = kept_limit(None, kept_cap());
+            self.limit = if crate::opt55::enabled(49) { 0 } else { kept_limit(None, kept_cap()) };
             self.trim_to_limit(frame);
             return;
         };
-        self.limit = kept_limit(Some(f.target()), kept_cap());
+        self.limit = if crate::opt55::enabled(49) {
+            let free = f.target().saturating_sub(f.used.saturating_add(f.reserve()));
+            let ceiling = crate::opt55::cache_limit().min(kept_cap().unwrap_or(u64::MAX));
+            crate::opt55::budget(self.limit, ceiling, free, self.kept_bytes)
+        } else {
+            kept_limit(Some(f.target()), kept_cap())
+        };
         self.trim_to_limit(frame);
         let going: u64 = self.going.iter().map(|g| g.2).sum();
         let asked = f.used.saturating_add(f.reserve()).saturating_sub(f.target());
@@ -1795,6 +1844,9 @@ impl Store {
     fn drop_oldest(&mut self, frame: u64) -> Option<u64> {
         let (_, name) = self.kept.pop_first()?;
         let s = self.by_name.remove(&name)?;
+        if crate::opt55::enabled(48) {
+            self.real.evicted += 1;
+        }
         self.kept_bytes = self.kept_bytes.saturating_sub(s.bytes);
         self.going.push_back((crate::host::started(), frame, s.bytes));
         add(DROPPED, 1);
@@ -2037,7 +2089,7 @@ pub fn hand_out_loaded(l: &Loaded) -> u64 {
     match (&shape, &hosted) {
         (Some(shape), Some(hosted)) if !bytes.is_empty() => {
             let mips = shape.layout().desc.mips;
-            let d = detile(shape, hosted, (0, mips), 0, bytes, false, None, LOADED_BYTES, false, &mut Landing::default());
+            let d = detile(shape, hosted, (0, mips), 0, bytes, false, None, LOADED_BYTES, false, false, &mut Landing::default());
             let layout = shape.layout();
             let slices = if layout.desc.dimension == larp_formats::texture::Dimension::Tex3d { 1 } else { layout.slices };
             let missing = (mips * slices) as usize - d.done.len().min((mips * slices) as usize);
@@ -2769,7 +2821,7 @@ pub(crate) fn line(frames: f64) {
         stream47::report();
         // A missed snapshot is harmless. Counters are cumulative. Never
         // stall the frame waiting for a worker or format logs under MIPS.
-        let counts = MIPS.try_lock().ok().and_then(|m| m.as_ref().map(|m| m.store.replay.counts));
+        let counts = simulate().then(|| MIPS.try_lock().ok().and_then(|m| m.as_ref().map(|m| m.store.replay.counts))).flatten();
         if let Some(counts) = counts {
             counts.report();
         }

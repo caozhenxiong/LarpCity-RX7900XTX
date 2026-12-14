@@ -1,6 +1,6 @@
 //! Short title-list times and the existing host queue clock. Never wait
 //! for the card or infer exclusive shader times from these stretches.
-use super::super::{DRAWS, SUMS, Sum, WorkTicks};
+use super::super::{SUMS, Sum, WorkTicks, phase::stage_key};
 use std::collections::HashMap;
 use std::sync::Mutex;
 use std::sync::atomic::{AtomicU64, Ordering};
@@ -44,24 +44,6 @@ pub(crate) fn clock(frames: f64, ms: [f64; 6]) {
     for (dst, value) in total.1.iter_mut().zip(ms) {
         *dst += frames * value;
     }
-}
-
-fn stage_key(name: &str) -> Option<(&'static str, &str)> {
-    let (kind, label) = if let Some(stages) = name.strip_prefix(DRAWS) {
-        ("graphics", stages.rsplit(" + ").next()?)
-    } else if name.starts_with("compute ") || (name.ends_with(']') && name.contains(" [compute ")) {
-        ("compute", name)
-    } else {
-        return None;
-    };
-    let raw = label
-        .rsplit_once(" [")
-        .map_or(label, |(_, id)| id.trim_end_matches(']'));
-    let (_, hash) = raw.split_once(' ')?;
-    if hash.is_empty() || !hash.bytes().all(|b| b.is_ascii_hexdigit()) {
-        return None;
-    }
-    Some((kind, raw))
 }
 
 fn rank(window: u8, queue: usize, kind: &str, entries: HashMap<&str, Sum>, scale: f64) {

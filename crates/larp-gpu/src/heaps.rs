@@ -254,7 +254,9 @@ fn take(device: &ID3D12Device, kind: Kind, len: u64) -> Option<(ID3D12Heap, usiz
     };
     let mut heap: Option<ID3D12Heap> = None;
     // SAFETY: plain creation.
-    let made = unsafe { device.CreateHeap(&desc, &mut heap) };
+    let made = crate::texevents::api55(crate::texevents::Api55::Heap, || unsafe {
+        device.CreateHeap(&desc, &mut heap)
+    });
     let Some(heap) = made.ok().and(heap) else {
         let mut pools = pools();
         let pool = &mut pools[kind as usize];
@@ -429,7 +431,7 @@ pub(crate) fn buffer(
     flags: D3D12_RESOURCE_FLAGS,
 ) -> Option<ID3D12Resource> {
     let len = piece_len(size)?;
-    let (heap, number, at) = take(device, kind, len)?;
+    let (heap, number, at) = crate::texevents::api55(crate::texevents::Api55::Take, || take(device, kind, len))?;
     let desc = D3D12_RESOURCE_DESC {
         Dimension: D3D12_RESOURCE_DIMENSION_BUFFER,
         Width: size.max(1),
@@ -443,7 +445,9 @@ pub(crate) fn buffer(
     };
     let mut made: Option<ID3D12Resource> = None;
     // SAFETY: a heap of ours and a piece of it nothing else lies in.
-    let placed = unsafe { device.CreatePlacedResource(&heap, at, &desc, state, None, &mut made) };
+    let placed = crate::texevents::api55(crate::texevents::Api55::Placed, || unsafe {
+        device.CreatePlacedResource(&heap, at, &desc, state, None, &mut made)
+    });
     let Some(buffer) = placed.as_ref().ok().and(made) else {
         give(kind as usize, number, at, len);
         static SAID: std::sync::Once = std::sync::Once::new();

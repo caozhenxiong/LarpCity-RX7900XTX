@@ -152,3 +152,59 @@ fn wait_for_signal(fence: &ID3D12Fence, value: u64) {
         std::thread::sleep(Duration::from_millis(1));
     }
 }
+
+
+#[test]
+#[ignore = "run alone on RX 7900 XTX with standalone diagnostic capture"]
+fn opt55_adaptive_on_hardware() {
+    larp_core::logging::init();
+    let host = crate::host::host().expect("D3D12 device");
+    assert!(crate::opt55::enabled(48) && crate::opt55::enabled(54) && crate::opt55::diagnose());
+    assert!(requested() && paged() && !active() && !times());
+    // SAFETY: test fences are signalled on their respective real queues.
+    let fences: [ID3D12Fence; 2] = std::array::from_fn(|_| unsafe {
+        host.device.CreateFence(0, D3D12_FENCE_FLAG_NONE).unwrap()
+    });
+    for burst in 0..2 {
+        for _ in 0..4 {
+            after_report(9200., 135., false);
+            assert!(!active());
+        }
+        for _ in 0..12 {
+            super::present55(43_000);
+        }
+        assert!(active());
+        for window in 0..3 {
+            for queue in [GRAPHICS, COMPUTE] {
+                let list = host.new_list().unwrap();
+                crate::cardzones::title_records(Some("phase 19: indirect lighting"));
+                for index in 0..64 {
+                    let label = if index % 2 == 0 { SHADER[queue] } else { OTHER[queue] };
+                    mark(&list, 1 + index % 2, || Cow::Borrowed(label));
+                }
+                list.close();
+                let value = 1 + burst * 3 + window;
+                host.run_own_on_queue_for_test(queue, &list.list, &fences[queue], value).unwrap();
+                wait_for_signal(&fences[queue], value);
+                landed(queue, &list, Sending::default());
+                assert_eq!(list.zones.marks().marks.len(), 64);
+            }
+            clock(110., [0.; 6]);
+            after_report(9600., 110., false);
+            assert!(SUMS.iter().all(|slot|slot.lock().unwrap().is_none()));
+            assert_eq!(active(), window != 2);
+        }
+    }
+}
+
+#[test]
+#[ignore = "run alone on RX 7900 XTX with standalone benchmark settings"]
+fn opt55_scoring_does_not_capture() {
+    let _host = crate::host::host().expect("D3D12 device");
+    assert!(crate::opt55::enabled(48) && !crate::opt55::diagnose());
+    assert!(requested() && paged() && !times());
+    for _ in 0..42 {
+        after_report(11000., 110., false);
+        assert!(!active());
+    }
+}

@@ -1,7 +1,9 @@
 # LarpCity · RX 7900 XTX
 
-本仓库基于本地 LarpCity 1.3.1 AMD 源码快照，包含截至 Opt47 的图形运行时、资源预读、着色器实验、监控脚本和测试。当前版本的离线测试与游戏内实测分开记录。
+本仓库基于本地 LarpCity 1.3.1 AMD 源码快照，包含截至 Opt55 的图形运行时、资源预读、着色器实验、监控脚本和测试。当前版本的离线测试与游戏内实测分开记录。
 
+- [Opt55 集成版、启动入口与离线验证](rx7900xtx/opt55/README.md) · 已完成构建和硬件离线检查，游戏内性能待测
+- [Opt54 阶段计时与 Opt55 着色器审计](rx7900xtx/opt55/shader/README.md)
 - [Opt47 集成版与测试步骤](rx7900xtx/opt47/README.md)
 - [Opt40 改动、运行配置及回退说明](rx7900xtx/opt40/README.md)
 - [Opt38 着色器验证流程](rx7900xtx/opt40/shader/README.md)

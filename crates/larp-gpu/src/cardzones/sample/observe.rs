@@ -145,6 +145,9 @@ pub(super) fn report(draws: f64, frames: f64, transition: bool) {
     if super::stream_enabled() {
         crate::cardzones::latency::report(report);
         if tag == "Opt40" {
+            if crate::opt55::enabled(48) {
+                crate::opt55::report(report);
+            }
             crate::opt40::report(report);
             crate::opt47::report(report, frames, draws, sampling, transition, behind);
             crate::host::ready47::report(report);

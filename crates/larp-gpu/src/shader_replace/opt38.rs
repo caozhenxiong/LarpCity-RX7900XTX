@@ -10,6 +10,14 @@ use std::sync::atomic::Ordering::Relaxed;
 type Pair = (&'static str, &'static str, &'static str);
 const PAIRS: &[Pair] = include!("opt38/pairs.rs");
 const HOT: &[Pair] = include!("opt38/pairs47.rs");
+const PROFILED: &[Pair] = include!("opt38/pairs55.rs");
+
+// Track both sides of an A/B even if no replacement was enabled or loaded.
+pub(crate) fn tracked_hashes() -> impl Iterator<Item = (&'static str, u8)> {
+    HOT.iter()
+        .map(|p| (p.0, 47))
+        .chain(PROFILED.iter().map(|p| (p.0, 55)))
+}
 
 struct Variant {
     key: &'static str,
@@ -32,6 +40,11 @@ static OPT38: Catalog = Catalog {
 static OPT47: Catalog = Catalog {
     number: 47,
     pairs: HOT,
+    active: OnceLock::new(),
+};
+static OPT55: Catalog = Catalog {
+    number: 55,
+    pairs: PROFILED,
     active: OnceLock::new(),
 };
 
@@ -101,11 +114,15 @@ pub(super) fn load(folder: &Path) {
     if crate::opt47::requested(47) {
         OPT47.load(folder);
     }
+    if crate::opt55::requested(55) {
+        OPT55.load(folder);
+    }
 }
 
 pub(super) fn identify(hash: &mut blake3::Hasher) {
     OPT38.identify(hash, b"opt38-rdna3-address-v1");
     OPT47.identify(hash, b"opt47-rdna3-heavy-address-v1");
+    OPT55.identify(hash, b"opt55-rdna3-ranked-address-v1");
 }
 
 fn matches_original(variant: &Variant, bytes: &[u8], heap: u32, title: u32) -> bool {
@@ -118,12 +135,17 @@ pub(super) fn apply(key: &str, stage: &str, host: &mut HostShader) -> Option<&'s
     }
     let (number, candidate) = if let Some(v) = OPT38.find(key) {
         (OPT38.number, v)
-    } else {
-        let v = OPT47.find(key)?;
+    } else if let Some(v) = OPT47.find(key) {
         if !crate::opt47::enabled(47) {
             return None;
         }
         (OPT47.number, v)
+    } else {
+        let v = OPT55.find(key)?;
+        if !crate::opt55::enabled(55) {
+            return None;
+        }
+        (OPT55.number, v)
     };
     if !matches_original(
         candidate,
@@ -168,6 +190,17 @@ mod tests {
         for &(key, _, _) in HOT {
             assert!(PAIRS.binary_search_by_key(&key, |v| v.0).is_err());
         }
+    }
+
+    #[test]
+    fn opt55_profiled_variants_and_tracking_are_disjoint() {
+        valid_table(PROFILED);
+        let keys: std::collections::HashSet<_> = tracked_hashes().map(|(key, _)| key).collect();
+        assert_eq!(keys.len(), HOT.len() + PROFILED.len());
+        assert!(
+            keys.iter()
+                .all(|key| PAIRS.binary_search_by_key(key, |v| v.0).is_err())
+        );
     }
 
     #[test]

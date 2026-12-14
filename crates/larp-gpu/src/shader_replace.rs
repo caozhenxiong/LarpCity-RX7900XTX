@@ -182,6 +182,7 @@ static WITHOUT: AtomicU64 = AtomicU64::new(0);
 
 mod opt24;
 mod opt38;
+pub(crate) use opt38::tracked_hashes;
 
 /// What the folder [`open`] read holds, taken just before [`read`]: its path
 /// and every file of it and of its variant folders, by name and bytes

@@ -653,6 +653,12 @@ mod opt22;
 mod opt27;
 pub(crate) mod opt32;
 mod opt46;
+mod submit55;
+
+pub(crate) fn report55() {
+    submit55::report();
+    opt46::report55();
+}
 
 pub(crate) fn opt25_report(report: u64) {
     opt21::report(report);
@@ -9006,6 +9012,16 @@ impl Host {
         }
     }
 
+    /// The graphics fence, including every mip send. Device removal reports
+    /// u64::MAX and must never turn in-flight pages into free space.
+    pub(crate) fn mip_completed55(&self) -> u64 {
+        // SAFETY: a read of the host's live fence.
+        match unsafe { self.fences[crate::queues::GRAPHICS].GetCompletedValue() } {
+            u64::MAX => 0,
+            completed => completed,
+        }
+    }
+
     /// [`Host::texture_send`]'s part for the mip handles (`crate::mips`):
     /// one list makes their queued uploads and card copies in the order
     /// they were queued, each texture moved to the copy state it needs
@@ -9070,9 +9086,16 @@ impl Host {
                 let mut barriers = Vec::new();
                 for op in &ops {
                     match op {
-                        Op::Upload { into, buffer, copies, slow } => {
+                        Op::Upload { into, buffer, copies, slow, lease } => {
                             buffers.push(buffer.clone());
                             let Some(i) = find(&mut seen, into) else { continue };
+                            if let Some(page) = lease {
+                                // Every signal goes under the submission lock. The next
+                                // GRAPHICS signal follows this list (sends_signal or
+                                // the synchronous submission). Never use COPY here.
+                                let next = self.signalled[crate::queues::GRAPHICS].load(Ordering::Acquire) + 1;
+                                page.graphics_use(next);
+                            }
                             if let Some(tag) = slow {
                                 slow_uploads.push(**tag);
                             }
@@ -11054,13 +11077,21 @@ impl Host {
     /// whose copy back takes a texture to a copy layout that the lists may
     /// reach so ([`bracketed`]). `floor` is the compute queue's fence value
     /// the title's waits put them behind ([`Host::title_ordered`]).
-    fn graphics_lists(&self, g: &Touch, floor: u64, completed: Option<u64>, delay: Option<&mut Option<opt46::Join>>) {
+    fn graphics_lists(
+        &self, g: &Touch, floor: u64, completed: Option<u64>,
+        delay: Option<(opt46::Prefix<'_>, &mut Option<opt46::Join>)>,
+    ) {
         use crate::queues::{COMPUTE, GRAPHICS};
+        let mut peers = 0;
         let Some(deps) = self.flights(COMPUTE, FlightScope::Dependencies(floor), completed, |flights, covered| {
             if delay.is_some() {
                 // A late wait cannot cover an older conflict before the
                 // split. Check *all* peers, not the reverse early-out scan.
-                return dependencies::across(g, flights.map(|f| (f.fence, f.touch_ref())), covered, floor);
+                let all = flights.map(|f| {
+                    peers += 1;
+                    (f.fence, f.touch_ref())
+                });
+                return dependencies::across(g, all, covered, floor);
             }
             self.deps.scan(g, flights, covered, floor, 0)
         })
@@ -11068,7 +11099,7 @@ impl Host {
             return;
         };
         crate::queues::unordered(GRAPHICS, deps.unordered);
-        if let Some(slot) = delay && let Some(join) = opt46::after_prefix(&deps) {
+        if let Some((prefix, slot)) = delay && let Some(join) = prefix.schedule(self, &deps, floor, completed, peers) {
             *slot = Some(join);
             return;
         }
@@ -11431,17 +11462,24 @@ impl Host {
         crate::copystat::submission_begins();
         // Diagnostics: the phases of the submission (`crate::vmcalls`).
         let _phase = crate::vmcalls::enter(crate::vmcalls::Phase::Begin);
+        use submit55::Phase as CpuPhase;
+        let mut meter = submit55::Meter::new();
+        let summarize = late && !own && crate::opt55::enabled(52);
         let recorded = (late && !own && crate::opt47::enabled(43)).then(|| {
             let plan = recorded47::Recorded::scan(runs);
             timeline.steps = plan.steps;
             timeline.static_plan = true;
             plan
         });
+        let skip_plan = recorded.as_ref().is_some_and(recorded47::Recorded::can_skip_plan);
+        let skip_block = recorded.as_ref().is_some_and(recorded47::Recorded::can_skip_blocked);
+        meter.end(CpuPhase::Scan);
         // One submission at a time from preparation to copy-back: snapshots
         // and the ranges shaders write are per host copy, not per submission.
         timeline.wait();
         let mut submitted = self.submitted.lock().unwrap_or_else(|e| e.into_inner());
         timeline.lock();
+        meter.end(CpuPhase::Lock);
         #[cfg(feature = "diagnostics")]
         let locked = std::time::Instant::now();
         clock.end(StepTime::Lock);
@@ -11451,17 +11489,23 @@ impl Host {
         // Flights in the air ([`late`]): a submission that is waited for
         // settles them first, one sent ahead only if preparing it reads
         // what they write.
-        if late {
+        if skip_plan {
+            // No copy, fill or ordinary refresh. Preserve both resets of
+            // plan_card_order even when this thread previously did work.
+            PLANNED.with(|p| p.borrow_mut().clear());
+            CARD_COPIES.with(|c| c.borrow_mut().clear());
+        } else if late {
             plan_card_order(runs);
         } else {
             PLANNED.with(|p| p.borrow_mut().clear());
         }
         timeline.plan();
+        meter.end(CpuPhase::Plan);
         clock.end(StepTime::Plan);
         crate::submitzones::to(crate::submitzones::Place::Blocked);
         if !late {
             self.settle(&mut submitted, WHY_SYNC);
-        } else if let Some(why) = late_blocked(runs) {
+        } else if !skip_block && let Some(why) = late_blocked(runs) {
             if why == WHY_READ {
                 #[cfg(feature = "diagnostics")]
                 let read_settle = ReadSettle::begin(runs);
@@ -11498,10 +11542,15 @@ impl Host {
         // host queues (on the compute queue at [`Host::compute_lists`]); on
         // its own queue the wait is the list's, recorded anew where the
         // list was submitted before with no reset ([`Host::sync_list`]).
-        let setup = runs.iter().any(|r| r.repeat().syncs);
+        let mut setup = !summarize && runs.iter().any(|r| r.repeat().syncs);
+        let mut repeats = 0;
         for r in runs {
             let repeat = r.repeat();
+            if summarize {
+                setup |= repeat.syncs;
+            }
             if repeat.again {
+                repeats += 1;
                 crate::queues::repeated(queue, repeat.syncs, repeat.worked);
             }
         }
@@ -11520,6 +11569,7 @@ impl Host {
         // The ranges shaders write are counted for it (with the relay).
         crate::shadow::preparing(this_submission);
         timeline.prepare();
+        meter.end(CpuPhase::Begin);
         let started = std::time::Instant::now();
         #[cfg(feature = "diagnostics")]
         let (lock, before) = ((locked - called).as_micros() as u64, (started - locked).as_micros() as u64);
@@ -11616,7 +11666,7 @@ impl Host {
                 // may write too, and this submission refreshes it. The flights
                 // are settled, and the asking made again: the copy-back wrote
                 // title memory, which other copies of it must see.
-                if behind && stale_under_flights(runs) {
+                if behind && recorded.as_ref().and_then(recorded47::Recorded::stale).unwrap_or_else(|| stale_under_flights(runs)) {
                     let settling = std::time::Instant::now();
                     self.settle(&mut submitted, WHY_STALE);
                     settled += settling.elapsed();
@@ -11625,6 +11675,7 @@ impl Host {
             });
         }
         clock.end(StepTime::Watch);
+        meter.end(CpuPhase::Watch);
         crate::vmcalls::set(crate::vmcalls::Phase::Refresh);
         let mut noted = PreludeNotes::default();
         // Where groups of `lists` end ([`Host::send_groups`]), and per run
@@ -11733,6 +11784,7 @@ impl Host {
             }
         }
         clock.end(StepTime::Record);
+        meter.end(CpuPhase::Record);
         crate::submitzones::to(crate::submitzones::Place::Flush);
         batch.flush();
         batch.refreshes.reuse();
@@ -11781,7 +11833,9 @@ impl Host {
         // Textures of the title's events (`crate::texevents`): their copies
         // ahead of this submission's lists, then the slots the events wrote.
         crate::submitzones::to(crate::submitzones::Place::TextureSend);
+        meter.end(CpuPhase::Snapshot);
         self.texture_send(this_submission);
+        meter.end(CpuPhase::Texture);
         // Buffer objects (`crate::bufobj`, diagnostics): the lists that used
         // one while a write lock on it was open, against the lock now; and
         // the check's sweep, once a frame.
@@ -11844,7 +11898,11 @@ impl Host {
         // graphics queue ahead of them.
         crate::sparse::send(self);
         clock.end(StepTime::Upload);
+        meter.end(CpuPhase::Upload);
         crate::submitzones::to(crate::submitzones::Place::CardBefore);
+        let summarized = summarize && recorded.is_some();
+        submit55::count(summarized, runs.len(), repeats, skip_plan, skip_block,
+            recorded.as_ref().filter(|_| behind && summarized).map(|p| (p.refreshes, p.unique())));
         let back = match recorded {
             Some(plan) => plan.resolve(runs, &mut timeline),
             None => declared_writes(runs),
@@ -11854,6 +11912,7 @@ impl Host {
             lists.push(Some(check));
         }
         self.sends_signal(&mut submitted, late);
+        meter.end(CpuPhase::Card);
         let prepared = std::time::Instant::now();
         timeline.ready();
         // What the lists touch, kept with the flight for the other queue's
@@ -11875,10 +11934,10 @@ impl Host {
             } else if queue == crate::queues::GRAPHICS {
                 if let Some(done) = self.pending_flights(crate::queues::COMPUTE, floor) {
                     let t = Box::new(Touch::of(runs, card.as_ref(), &noted, from));
-                    let candidate = !mixed && !setup && card.is_none()
-                        && lists.len() == title_list_count + usize::from(!noted.moves.is_empty())
-                        && opt46::can_delay(&noted.moves, &ends, lists.len(), runs);
-                    self.graphics_lists(&t, floor, Some(done), candidate.then_some(&mut copyback_wait));
+                    let shape = !mixed && !setup && card.is_none()
+                        && lists.len() == title_list_count + usize::from(!noted.moves.is_empty());
+                    let candidate = opt46::candidate(shape, &noted, &ends, lists.len(), runs);
+                    self.graphics_lists(&t, floor, Some(done), candidate.map(|p| (p, &mut copyback_wait)));
                     Some(FlightTouch::Ready(t))
                 } else {
                     Some(FlightTouch::Pending {
@@ -14986,6 +15045,7 @@ impl Host {
     /// (`crate::hostmem`).
     #[track_caller]
     pub(crate) fn upload_buffer(&self, pool: Pool, size: u64) -> Option<(ID3D12Resource, *mut u8)> {
+        use crate::texevents::{Api55, api55};
         MADE[0].fetch_add(1, Ordering::Relaxed);
         MADE[1].fetch_add(size, Ordering::Relaxed);
         // A piece of a heap of ours (`crate::heaps`): the CPU fills what it
@@ -15000,7 +15060,7 @@ impl Host {
         ) {
             let mut data = std::ptr::null_mut();
             // SAFETY: a live upload buffer, mapped whole.
-            if unsafe { buffer.Map(0, None, Some(&mut data)) }.is_ok() {
+            if api55(Api55::Map, || unsafe { buffer.Map(0, None, Some(&mut data)) }).is_ok() {
                 note_buffer("upload", &buffer, size);
                 return Some((buffer, data.cast()));
             }
@@ -15026,7 +15086,7 @@ impl Host {
         let mut buffer: Option<ID3D12Resource> = None;
         let mut data = std::ptr::null_mut();
         // SAFETY: plain creation and mapping of an upload buffer.
-        let made = unsafe {
+        let made = api55(Api55::Committed, || unsafe {
             self.device
                 .CreateCommittedResource(
                     &heap,
@@ -15036,11 +15096,11 @@ impl Host {
                     None,
                     &mut buffer,
                 )
-                .and_then(|()| {
-                    let b = buffer.as_ref().ok_or_else(windows::core::Error::empty)?;
-                    b.Map(0, None, Some(&mut data))
-                })
-        };
+        }).and_then(|()| {
+            let b = buffer.as_ref().ok_or_else(windows::core::Error::empty)?;
+            // SAFETY: the committed resource is an upload buffer, mapped whole.
+            api55(Api55::Map, || unsafe { b.Map(0, None, Some(&mut data)) })
+        });
         match made {
             Ok(()) => Some((
                 buffer.inspect(|b| {
@@ -15416,7 +15476,7 @@ impl Meter {
     /// one time to the next.
     fn intervals_line(&mut self) {
         let mut times = std::mem::take(&mut self.intervals);
-        if crate::cardzones::sample::requested() {
+        if crate::cardzones::sample::requested() || crate::opt55::enabled(48) {
             // The existing samples, in order. No per-frame I/O or new timer.
             tracing::info!("{} present_us {times:?}", crate::cardzones::sample::tag());
         }
@@ -15456,6 +15516,10 @@ impl Meter {
         if let Some(before) = self.presented.replace(now) {
             let us = (now - before).as_micros().min(u128::from(u32::MAX)) as u32;
             self.intervals.push(us);
+            if crate::opt55::enabled(48) && crate::opt55::diagnose() {
+                crate::opt55::present(us);
+                crate::cardzones::sample::present55(us);
+            }
             if crate::cardzones::latency::enabled() {
                 crate::cardzones::latency::present(self.intervals.len(), us);
             }
