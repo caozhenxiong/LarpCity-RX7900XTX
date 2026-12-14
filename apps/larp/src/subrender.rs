@@ -646,7 +646,10 @@ pub fn recording_threads(blake3_hex: &str, base: usize) {
         return;
     };
     // Eight at most: a recording thread's context takes a bit of a byte.
-    let Some(threads) = asked((BUILT + s.added.len().min(larp_loader::MAX_ADDED)).min(8)) else { return };
+    let Some(threads) = asked((BUILT + s.added.len().min(larp_loader::MAX_ADDED)).min(8)) else {
+        tracing::info!("recording threads: native {BUILT}, async compute left to the title");
+        return;
+    };
     let added = &s.added[..threads - BUILT];
     let Some(tls) = larp_loader::title_tls_index() else {
         tracing::warn!("recording threads: the title's TLS index is not known; the title keeps its {BUILT}");

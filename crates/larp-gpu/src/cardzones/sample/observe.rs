@@ -1,0 +1,105 @@
+//! Opt07 submission counters. These are commands and dependency decisions,
+//! not durations. No fence polling, queue flush or GPU work on this path.
+use super::opt07;
+use std::sync::Mutex;
+use std::sync::atomic::{AtomicU64, Ordering::Relaxed};
+
+const REASONS: usize = crate::queues::WHY_FETCH + 1;
+struct Counters {
+    batches: AtomicU64,
+    lists: AtomicU64,
+    waits: [AtomicU64; REASONS],
+    copy: AtomicU64,
+    conflicts: [AtomicU64; 3],
+    indirect: [AtomicU64; 2],
+}
+impl Counters {
+    const fn new() -> Self {
+        Self {
+            batches: AtomicU64::new(0),
+            lists: AtomicU64::new(0),
+            copy: AtomicU64::new(0),
+            waits: [const { AtomicU64::new(0) }; REASONS],
+            conflicts: [const { AtomicU64::new(0) }; 3],
+            indirect: [const { AtomicU64::new(0) }; 2],
+        }
+    }
+}
+
+static STATS: [Counters; 2] = [const { Counters::new() }; 2];
+static CLOCK: Mutex<(f64, [f64; 6])> = Mutex::new((0., [0.; 6]));
+static SERIES: AtomicU64 = AtomicU64::new(0);
+
+#[inline]
+pub(crate) fn submitted(q: usize, lists: usize) {
+    if opt07() && lists > 0 {
+        STATS[q].batches.fetch_add(1, Relaxed);
+        STATS[q].lists.fetch_add(lists as u64, Relaxed);
+    }
+}
+#[inline]
+pub(crate) fn wait(q: usize, reason: usize) {
+    if opt07() {
+        STATS[q].waits[reason].fetch_add(1, Relaxed);
+    }
+}
+#[inline]
+pub(crate) fn copy_wait(q: usize) {
+    if opt07() {
+        STATS[q].copy.fetch_add(1, Relaxed);
+    }
+}
+#[inline]
+pub(crate) fn conflicts(q: usize, count: [u64; 3]) {
+    if opt07() {
+        for (stat, n) in STATS[q].conflicts.iter().zip(count) {
+            if n != 0 {
+                stat.fetch_add(n, Relaxed);
+            }
+        }
+    }
+}
+#[inline]
+pub(crate) fn indirect(q: usize, count: [u32; 2]) {
+    if opt07() {
+        for (stat, n) in STATS[q].indirect.iter().zip(count) {
+            if n != 0 {
+                stat.fetch_add(n.into(), Relaxed);
+            }
+        }
+    }
+}
+
+pub(crate) fn clock(frames: f64, ms: [f64; 6]) {
+    let mut c = CLOCK.lock().unwrap_or_else(|e| e.into_inner());
+    c.0 += frames;
+    for (to, v) in c.1.iter_mut().zip(ms) {
+        *to += v * frames;
+    }
+}
+
+pub(super) fn report(draws: f64, frames: f64, transition: bool) {
+    let report = SERIES.fetch_add(1, Relaxed) + 1;
+    let sampling = u8::from(super::active());
+    let (n, total) = std::mem::take(&mut *CLOCK.lock().unwrap_or_else(|e| e.into_inner()));
+    let [idle, _, host_wait, ready, gfx_wait, async_wait] =
+        total.map(|t| if n > 0. { t / n } else { f64::NAN });
+    for (queue, s) in STATS.iter().enumerate() {
+        let batches = s.batches.swap(0, Relaxed);
+        let lists = s.lists.swap(0, Relaxed);
+        let copy = s.copy.swap(0, Relaxed);
+        let [title, shared, send, unknown, setup, fetch] =
+            s.waits.each_ref().map(|v| v.swap(0, Relaxed));
+        let [textures, ranges, held] = s.conflicts.each_ref().map(|v| v.swap(0, Relaxed));
+        let [indirect, bracket] = s.indirect.each_ref().map(|v| v.swap(0, Relaxed));
+        tracing::info!(
+            "Opt07 queues report={report} queue={queue} frames={frames:.0} draws={draws:.0} \
+             sampling={sampling} transition={transition} batches={batches} lists={lists} \
+             wait_title={title} wait_shared={shared} wait_upload={send} wait_unknown={unknown} \
+             wait_setup={setup} wait_fetch={fetch} wait_copy={copy} \
+             texture_pairs={textures} buffer_pairs={ranges} held_pairs={held} indirect={indirect} bracket={bracket} \
+             clock_frames={n:.0} idle_ms={idle:.4} host_wait_ms={host_wait:.4} both_ready_ms={ready:.4} \
+             gfx_wait_ms={gfx_wait:.4} async_wait_ms={async_wait:.4}"
+        );
+    }
+}

@@ -247,6 +247,7 @@ pub(crate) fn sent(queue: usize, beside: bool) {
 /// Host queue `queue` was told to wait for the other, for `why`
 /// (diagnostics).
 pub(crate) fn waited(queue: usize, why: usize) {
+    crate::cardzones::sample::observe::wait(queue, why);
     #[cfg(feature = "diagnostics")]
     count(queue, 3 + why);
     #[cfg(not(feature = "diagnostics"))]
@@ -257,6 +258,7 @@ pub(crate) fn waited(queue: usize, why: usize) {
 /// submission to host queue `queue`; `waited`: the queue was told to wait
 /// for [`WHY_UNTOLD`] by them (diagnostics).
 pub(crate) fn untold_textures(queue: usize, found: [u32; 2], waited: bool) {
+    crate::cardzones::sample::observe::indirect(queue, found);
     #[cfg(feature = "diagnostics")]
     if waited {
         for (c, n) in UNTOLD[queue].iter().zip(found) {
@@ -288,6 +290,7 @@ pub(crate) fn settled() {
 /// both naming a copy of memory the GPU owns or a buffer object
 /// (diagnostics).
 pub(crate) fn unordered(queue: usize, pairs: [u64; 3]) {
+    crate::cardzones::sample::observe::conflicts(queue, pairs);
     #[cfg(feature = "diagnostics")]
     for (c, n) in UNORDERED[queue].iter().zip(pairs) {
         c.fetch_add(n, std::sync::atomic::Ordering::Relaxed);

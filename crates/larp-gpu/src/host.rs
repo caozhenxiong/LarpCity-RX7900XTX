@@ -645,8 +645,11 @@ impl Spans {
 }
 
 mod copy_stream;
+mod dependencies;
 mod sync_plan;
+mod texture_uses;
 
+use dependencies::{Flights, Scope as FlightScope, across};
 use sync_plan::{furthest_wait, queue_wait, signal_group_boundaries};
 
 #[derive(Default)]
@@ -2332,6 +2335,9 @@ fn card_clock_line(frames: f64, ms: f64) -> Option<f64> {
         CARD_CLOCK_US.each_ref().map(|c| c.swap(0, Ordering::Relaxed) as f64 / 1000.0 / frames);
     if !CARD_CLOCK_WATCHED.iter().all(|w| w.load(Ordering::Relaxed)) {
         return None;
+    }
+    if crate::cardzones::sample::opt07() {
+        crate::cardzones::sample::observe::clock(frames, [idle, behind, stood, both, graphics, compute]);
     }
     if crate::cardzones::sample::active() {
         crate::cardzones::sample::clock(frames, [idle, behind, stood, both, graphics, compute]);
@@ -5812,7 +5818,7 @@ struct TexUse {
 /// by a computed index is not in it.
 #[derive(Default)]
 struct Touch {
-    textures: FastMap<usize, TexUse>,
+    textures: texture_uses::TextureUses,
     /// By host copy (its pointer): title address ranges, sorted and joined.
     reads: FastMap<usize, Vec<(usize, usize)>>,
     writes: FastMap<usize, Vec<(usize, usize)>>,
@@ -5845,7 +5851,7 @@ impl Touch {
         };
         for list in runs {
             for (&key, n) in list.named.lock().unwrap_or_else(|e| e.into_inner()).iter() {
-                t.textures.entry(key).or_insert(TexUse { write: false, bracket: false }).write |= n.write;
+                t.textures.insert(key, TexUse { write: n.write, bracket: false });
             }
             {
                 let deferred = list.deferred();
@@ -5877,7 +5883,7 @@ impl Touch {
         }
         // The layer's own: a texture taken to a copy layout and back.
         for &key in &noted.moves {
-            t.textures.entry(key).or_insert(TexUse { write: false, bracket: false }).bracket = true;
+            t.textures.insert(key, TexUse { write: false, bracket: true });
         }
         t.fills.extend(noted.read.iter().copied());
         if let Some(plan) = card {
@@ -5942,15 +5948,7 @@ struct Shared {
 /// the console. They are counted.
 fn meet(a: &Touch, b: &Touch) -> Shared {
     let mut s = Shared::default();
-    for (k, u) in &a.textures {
-        let Some(v) = b.textures.get(k) else { continue };
-        if u.write || v.write {
-            s.order = true;
-            s.textures = true;
-        } else if u.bracket || v.bracket {
-            s.order = true;
-        }
-    }
+    (s.order, s.textures) = a.textures.conflict(&b.textures);
     for (x, y) in [(a, b), (b, a)] {
         for (k, w) in &x.writes {
             if y.reads.get(k).is_some_and(|r| ranges_meet(r, w)) || y.writes.get(k).is_some_and(|r| ranges_meet(r, w)) {
@@ -5984,7 +5982,7 @@ fn meet(a: &Touch, b: &Touch) -> Shared {
 /// texture is behind every flight before it on its queue, and [`meet`]
 /// puts the submission behind it.
 fn untold(t: &Touch, newest: &Touch) -> u32 {
-    t.textures.iter().filter(|(k, u)| u.bracket && !u.write && !newest.textures.contains_key(*k)).count() as u32
+    t.textures.untracked(&newest.textures, false)
 }
 
 /// The other way round from [`untold`]: the textures flight `f` of the
@@ -6003,66 +6001,39 @@ fn untold(t: &Touch, newest: &Touch) -> u32 {
 /// not write (a first copy into a buffer just asked for) is asked about
 /// whatever the title's waits. A texture `t` names is [`meet`]'s.
 fn bracketed(t: &Touch, f: &Touch, floor: u64) -> u32 {
-    let into = floor > f.from;
-    f.textures.iter().filter(|(k, u)| u.bracket && (into || !u.write) && !t.textures.contains_key(*k)).count() as u32
-}
-
-/// [`Host::graphics_lists`] and [`Host::compute_lists`]: submission `t` to
-/// host queue `queue` against `flights` of the other queue, those above
-/// the title's order (oldest first; `waited`: the other queue's fence value
-/// `queue` was told to wait for so far; `floor`: the one the title's waits
-/// put `t` behind, [`Host::title_ordered`]). The newest flight it shares
-/// something with ([`meet`]; 0: none), and where [`untold`] found textures
-/// the newest flight does not name or [`bracketed`] textures of a flight
-/// `queue` is not behind yet, the newest such flight with what each found.
-/// The pairs the title's waits leave unordered are counted.
-fn across(
-    queue: usize,
-    t: &Touch,
-    flights: &[(u64, Option<&Touch>)],
-    waited: u64,
-    floor: u64,
-) -> (u64, Option<(u64, [u32; 2])>) {
-    let mut shared = 0;
-    let mut pairs = [0u64; 3];
-    let (mut latest, mut found) = (0, [0u32; 2]);
-    for &(fence, other) in flights {
-        let Some(other) = other else {
-            shared = fence;
-            continue;
-        };
-        let s = meet(t, other);
-        if s.order {
-            shared = fence;
-        }
-        for (n, on) in pairs.iter_mut().zip([s.textures, s.ranges, s.held]) {
-            *n += u64::from(on);
-        }
-        if fence > waited {
-            let n = bracketed(t, other, floor);
-            if n > 0 {
-                latest = fence;
-                found[1] += n;
-            }
-        }
-    }
-    crate::queues::unordered(queue, pairs);
-    if let Some(&(fence, Some(newest))) = flights.last()
-        && fence > waited
-    {
-        let n = untold(t, newest);
-        if n > 0 {
-            latest = fence;
-            found[0] = n;
-        }
-    }
-    (shared, (latest > 0).then_some((latest, found)))
+    f.textures.untracked(&t.textures, floor > f.from)
 }
 
 /// Whether `ranges` (sorted and joined, of one host copy) meet any of
 /// `other`'s.
 fn ranges_meet(ranges: &[(usize, usize)], other: &[(usize, usize)]) -> bool {
-    other.iter().any(|&(from, to)| touches(ranges, from, to))
+    // Both lists were sorted and joined by Touch::of. Preserve the
+    // semantics of touches even for an empty interval. Use binary
+    // search for sparse probes, a monotone cursor for dense interleaving.
+    if ranges.is_empty() || other.is_empty()
+        || ranges[0].0 >= other[other.len() - 1].1 || other[0].0 >= ranges[ranges.len() - 1].1
+    {
+        return false;
+    }
+    if other.len() <= 3 || ranges.len() / 8 > other.len() {
+        return other.iter().any(|&(from, to)| touches(ranges, from, to));
+    }
+    let mut at = 0;
+    for &(from, to) in other {
+        if from >= to {
+            continue;
+        }
+        while at < ranges.len() && ranges[at].1 <= from {
+            at += 1;
+        }
+        if at == ranges.len() {
+            return false;
+        }
+        if ranges[at].0 < to {
+            return true;
+        }
+    }
+    false
 }
 
 /// One thing in the line of what waits for the card, in order. (A few
@@ -8722,6 +8693,7 @@ impl Host {
             fail(format_args!("a host queue could not be told to wait for the copy queue ({e})"));
         }
         COPY_WAITS[1].fetch_add(1, Ordering::Relaxed);
+        crate::cardzones::sample::observe::copy_wait(queue);
         crate::cardzones::behind(queue, crate::cardzones::WAIT_COPY);
     }
 
@@ -9331,22 +9303,25 @@ impl Host {
         // ([`Host::graphics_send`]): the newest, and the host copies they
         // name (`None`: one of them is not known). Taken before the order of
         // the queue is held, which the line's lock must not be taken under.
-        let air = self
-            .flights(crate::queues::COMPUTE, 0, |flights, waited| {
-                let live: Vec<_> = flights.iter().filter(|f| f.0 > waited).collect();
-                let latest = live.last()?.0;
-                let mut named: Option<FastSet<usize>> = Some(FastSet::default());
-                for (_, t) in &live {
-                    match (t, named.as_mut()) {
-                        (Some(t), Some(n)) => n.extend(
+        let air = self.flights(crate::queues::COMPUTE, FlightScope::Sends, |flights, _| {
+            let mut latest = None;
+            let mut named: Option<FastSet<usize>> = Some(FastSet::default());
+            for flight in flights {
+                latest = Some(flight.fence);
+                // After an unknown flight, the eventual wait still reaches
+                // the newest one, but its reason cannot be narrowed again.
+                if let Some(n) = named.as_mut() {
+                    if let Some(t) = flight.touch_ref() {
+                        n.extend(
                             t.held.iter().chain(t.reads.keys()).chain(t.writes.keys()).chain(t.steps.keys()).chain(t.card.iter()).copied(),
-                        ),
-                        _ => named = None,
+                        );
+                    } else {
+                        named = None;
                     }
                 }
-                Some((latest, named))
-            })
-            .flatten();
+            }
+            Some((latest?, named))
+        });
         // With the relay: the order of the queue is held from here until
         // what is taken is on the queue, and the taking is numbered.
         let mut order = late().then(|| QUEUE_ORDER.lock().unwrap_or_else(|e| e.into_inner()));
@@ -10450,11 +10425,16 @@ impl Host {
     /// What host queue `queue`'s clock reads now, the clock its lists'
     /// timestamps are taken from, and its ticks a second.
     pub(crate) fn queue_clock(&self, queue: usize) -> Option<(u64, u64)> {
+        self.calibration(queue).map(|(tick, hz, _)| (tick, hz))
+    }
+
+    /// GPU ticks, ticks per second and their matching CPU QPC sample.
+    pub(crate) fn calibration(&self, queue: usize) -> Option<(u64, u64, u64)> {
         let (mut card, mut ours) = (0, 0);
         // SAFETY: plain queries of our queue.
         unsafe {
             self.queues[queue].GetClockCalibration(&mut card, &mut ours).ok()?;
-            Some((card, self.queues[queue].GetTimestampFrequency().ok()?))
+            Some((card, self.queues[queue].GetTimestampFrequency().ok()?, ours))
         }
     }
 
@@ -10570,6 +10550,7 @@ impl Host {
             crate::cardzones::sending(self, queue);
             // SAFETY: closed lists and our queue.
             unsafe { self.queues[queue].ExecuteCommandLists(lists) };
+            crate::cardzones::sample::observe::submitted(queue, lists.len());
         }
         #[cfg(feature = "diagnostics")]
         {
@@ -10605,6 +10586,7 @@ impl Host {
                 crate::cardzones::sending(self, queue);
                 // SAFETY: closed lists and our queue.
                 unsafe { self.queues[queue].ExecuteCommandLists(&lists[start..end]) };
+                crate::cardzones::sample::observe::submitted(queue, end - start);
             }
             let value = self.signal(submitted, queue)?;
             crate::queues::marked(queue);
@@ -10626,17 +10608,23 @@ impl Host {
         latest > floor.max(done)
     }
 
-    /// The flights of host queue `of` the card may still be running whose
-    /// fence value is above `floor`, oldest first, each with what it
-    /// touches (`None`: not known), given to `f` under the line's lock,
-    /// with the value of `of`'s fence the other queue was told to wait for
-    /// so far ([`Host::order`]). `None` if there are none.
-    fn flights<R>(&self, of: usize, floor: u64, f: impl FnOnce(&[(u64, Option<&Touch>)], u64) -> R) -> Option<R> {
+    /// The other queue's relevant flights, oldest first. The callback
+    /// borrows the line under its lock and must finish before issuing waits.
+    fn flights<R>(
+        &self,
+        of: usize,
+        scope: FlightScope,
+        inspect: impl FnOnce(Flights<'_>, u64) -> Option<R>,
+    ) -> Option<R> {
         let latest = self.signalled[of].load(Ordering::Acquire);
+        if latest <= scope.title_floor() {
+            return None;
+        }
+        let covered = self.waited.lock().unwrap_or_else(|e| e.into_inner())[crate::queues::other(of)];
+        let floor = scope.scan_floor(covered);
         if latest <= floor {
             return None;
         }
-        let waited = self.waited.lock().unwrap_or_else(|e| e.into_inner())[crate::queues::other(of)];
         // SAFETY: a plain query.
         let done = unsafe { self.fences[of].GetCompletedValue() };
         let floor = floor.max(done);
@@ -10644,18 +10632,7 @@ impl Host {
             return None;
         }
         let line = line();
-        let flights: Vec<(u64, Option<&Touch>)> = line
-            .line
-            .iter()
-            .filter_map(|item| match item {
-                Late::Run(flight) if flight.queue == of && flight.fence > floor => Some((flight.fence, flight.touch_ref())),
-                _ => None,
-            })
-            .collect();
-        if flights.is_empty() {
-            return None;
-        }
-        Some(f(&flights, waited))
+        inspect(Flights::new(&line.line, of, floor), covered)
     }
 
     /// Before a send of the layer's to the graphics queue (title bytes,
@@ -10667,12 +10644,16 @@ impl Host {
     /// marked for the compute queue's lists ([`Host::sends_signal`]).
     fn graphics_send(&self, kind: usize, touches: impl Fn(&Touch) -> bool) {
         self.sends_made.store(true, Ordering::Relaxed);
-        let decided = self.flights(crate::queues::COMPUTE, 0, |flights, waited| {
-            let mut live = flights.iter().filter(|f| f.0 > waited);
-            let latest = flights.last()?.0;
-            (latest > waited).then(|| (latest, live.any(|(_, t)| t.is_none_or(&touches))))
+        let decided = self.flights(crate::queues::COMPUTE, FlightScope::Sends, |flights, _| {
+            let mut latest = None;
+            let mut named = false;
+            for flight in flights {
+                latest = Some(flight.fence);
+                named = named || flight.touch_ref().is_none_or(&touches);
+            }
+            Some((latest?, named))
         });
-        if let Some(Some((latest, named))) = decided {
+        if let Some((latest, named)) = decided {
             let why = if named { crate::queues::WHY_SEND } else { crate::queues::WHY_UNTOLD };
             if self.order(crate::queues::GRAPHICS, latest, why) && !named {
                 crate::queues::untold_send(kind);
@@ -10791,18 +10772,20 @@ impl Host {
     /// the title's waits put them behind ([`Host::title_ordered`]).
     fn graphics_lists(&self, g: &Touch, floor: u64) {
         use crate::queues::{COMPUTE, GRAPHICS};
-        let Some((shared, untold)) =
-            self.flights(COMPUTE, floor, |flights, waited| across(GRAPHICS, g, flights, waited, floor))
+        let Some(deps) = self.flights(COMPUTE, FlightScope::Dependencies(floor), |flights, covered| {
+            across(g, flights.map(|f| (f.fence, f.touch_ref())), covered, floor)
+        })
         else {
             return;
         };
-        let mut need = (shared, crate::queues::WHY_SHARED);
-        if let Some((latest, _)) = untold {
+        crate::queues::unordered(GRAPHICS, deps.unordered);
+        let mut need = (deps.shared, crate::queues::WHY_SHARED);
+        if let Some((latest, _)) = deps.untold {
             crate::cardzones::sample::saved(crate::cardzones::sample::Saved::OrderCheck);
             need = furthest_wait(need, (latest, crate::queues::WHY_UNTOLD));
         }
         let waited = self.order(GRAPHICS, need.0, need.1);
-        if let Some((_, found)) = untold {
+        if let Some((_, found)) = deps.untold {
             crate::queues::untold_textures(GRAPHICS, found, waited && need.1 == crate::queues::WHY_UNTOLD);
         }
     }
@@ -10829,21 +10812,15 @@ impl Host {
     /// ([`Host::title_ordered`]).
     fn compute_lists(&self, c: &Touch, title: u64, floor: u64, setup: bool) {
         use crate::queues::{COMPUTE, GRAPHICS};
-        let mut need = (title, crate::queues::WHY_TITLE);
-        let mut raise = |value: u64, why: usize| {
-            if value > need.0 {
-                need = (value, why);
-            }
-        };
-        if setup {
-            raise(self.signalled[GRAPHICS].load(Ordering::Acquire), crate::queues::WHY_SETUP);
-        }
-        raise(self.sends_at.load(Ordering::Acquire), crate::queues::WHY_SEND);
+        let mut need = self.compute_base_wait(title, setup);
         let mut found = [0; 2];
-        if let Some((shared, untold)) = self.flights(GRAPHICS, floor, |flights, waited| across(COMPUTE, c, flights, waited, floor)) {
-            raise(shared, crate::queues::WHY_SHARED);
-            if let Some((latest, textures)) = untold {
-                raise(latest, crate::queues::WHY_UNTOLD);
+        if let Some(deps) = self.flights(GRAPHICS, FlightScope::Dependencies(floor), |flights, covered| {
+            across(c, flights.map(|f| (f.fence, f.touch_ref())), covered, floor)
+        }) {
+            crate::queues::unordered(COMPUTE, deps.unordered);
+            need = furthest_wait(need, (deps.shared, crate::queues::WHY_SHARED));
+            if let Some((latest, textures)) = deps.untold {
+                need = furthest_wait(need, (latest, crate::queues::WHY_UNTOLD));
                 found = textures;
             }
         }
@@ -10857,18 +10834,17 @@ impl Host {
     /// Fast path for [`Host::compute_lists`] when [`Host::has_flights`] saw
     /// no graphics flights above `floor`, avoiding building a [`Touch`].
     fn compute_lists_no_flights(&self, title: u64, setup: bool) {
-        use crate::queues::{COMPUTE, GRAPHICS};
-        let mut need = (title, crate::queues::WHY_TITLE);
-        let mut raise = |value: u64, why: usize| {
-            if value > need.0 {
-                need = (value, why);
-            }
-        };
+        let (value, why) = self.compute_base_wait(title, setup);
+        self.order(crate::queues::COMPUTE, value, why);
+    }
+
+    fn compute_base_wait(&self, title: u64, setup: bool) -> (u64, usize) {
+        use crate::queues::{GRAPHICS, WHY_SEND, WHY_SETUP, WHY_TITLE};
+        let mut need = (title, WHY_TITLE);
         if setup {
-            raise(self.signalled[GRAPHICS].load(Ordering::Acquire), crate::queues::WHY_SETUP);
+            need = furthest_wait(need, (self.signalled[GRAPHICS].load(Ordering::Acquire), WHY_SETUP));
         }
-        raise(self.sends_at.load(Ordering::Acquire), crate::queues::WHY_SEND);
-        self.order(COMPUTE, need.0, need.1);
+        furthest_wait(need, (self.sends_at.load(Ordering::Acquire), WHY_SEND))
     }
 
     /// A compute queue submission's lists go behind the relay's last fetch
@@ -10985,6 +10961,25 @@ impl Host {
         // landing wakes: not here, on the thread the frame waits for, nor
         // on the relay, whose landings every settle waits for.)
         drop(submitted);
+    }
+
+    #[cfg(test)]
+    pub(crate) fn run_own_on_queue_for_test(
+        &self,
+        index: usize,
+        list: &ID3D12GraphicsCommandList,
+        fence: &ID3D12Fence,
+        value: u64,
+    ) -> windows::core::Result<usize> {
+        let queue = &self.queues[index];
+        // SAFETY: the caller provides a closed list and keeps it and its
+        // private fence alive until this signal has completed.
+        unsafe {
+            queue.ExecuteCommandLists(&[Some(list.cast()?)]);
+            queue.Signal(fence, value)?;
+        }
+        crate::cardzones::sample::observe::submitted(index, 1);
+        Ok(queue.as_raw() as usize)
     }
 
     /// Runs `list`, a closed list of frame generation's

@@ -12,6 +12,19 @@ const MAX_REPORTS: u8 = 8;
 const STREAK: u8 = 3;
 
 mod capture;
+#[cfg(test)]
+mod dual_test;
+pub(crate) mod observe;
+mod timeline;
+pub(super) use timeline::interval;
+
+#[inline(always)]
+pub(crate) fn opt07() -> bool {
+    static ENABLED: OnceLock<bool> = OnceLock::new();
+    *ENABLED.get_or_init(|| {
+        std::env::var("LARP_CARD_TIMES").is_ok_and(|v| v.trim().eq_ignore_ascii_case("opt07"))
+    })
+}
 pub(crate) use capture::{Saved, clock, saved};
 pub(super) use capture::{allocation_failed, extra_pages};
 
@@ -21,13 +34,19 @@ pub(crate) fn paged() -> bool {
 }
 
 pub(crate) fn tag() -> &'static str {
-    if paged() { "Opt06" } else { "Opt05" }
+    if opt07() {
+        "Opt07"
+    } else if paged() {
+        "Opt06"
+    } else {
+        "Opt05"
+    }
 }
 static ACTIVE: AtomicBool = AtomicBool::new(false);
 
 fn schedule(value: &str) -> Option<(u8, u8)> {
     let v = value.trim();
-    if v.eq_ignore_ascii_case("opt06") {
+    if v.eq_ignore_ascii_case("opt06") || v.eq_ignore_ascii_case("opt07") {
         Some(OPT06)
     } else if v.eq_ignore_ascii_case("opt05") {
         Some((EARLY, LATEST))
@@ -142,6 +161,9 @@ impl Run {
 
     fn report(&mut self, draws: f64, frames: f64, transition: bool) {
         let Some(schedule) = mode() else { return };
+        if opt07() {
+            observe::report(draws, frames, transition);
+        }
         let step = self.step(if transition { 0.0 } else { draws }, schedule);
         match step {
             Step::Idle => return,
@@ -163,10 +185,14 @@ impl Run {
         // or waits for GPU completion. Windows near a boundary are partial.
         let missed = FULL.swap(0, Ordering::Relaxed);
         if paged() {
+            if opt07() {
+                timeline::report(self.sampled, frames);
+            }
             capture::emit(self.sampled, frames, draws, transition, missed);
             if step == Step::Finish {
                 tracing::info!(
-                    "Opt06 GPU sample end windows={} heavy={}",
+                    "{} GPU sample end windows={} heavy={}",
+                    tag(),
                     self.sampled,
                     self.heavy
                 );
@@ -303,7 +329,7 @@ mod tests {
 
     #[test]
     fn no_menu_trigger_and_no_indefinite_wait_for_busy_scenes() {
-        for key in ["opt04", "opt05", "opt06"] {
+        for key in ["opt04", "opt05", "opt06", "opt07"] {
             let mode = schedule(key).unwrap();
             let mut run = Run::default();
             for _ in 0..100 {

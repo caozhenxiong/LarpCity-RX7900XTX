@@ -823,12 +823,15 @@ fn landed_on(queue: usize, zones: &OnList, sent: Sending) {
             unsafe { std::slice::from_raw_parts(page.at, used) }
         };
         if last == 0 {
-            sum(queue, &m.marks[..n], part(0));
+            let ticks = part(0);
+            sample::interval(queue, &ticks[..=n]);
+            sum(queue, &m.marks[..n], ticks);
         } else {
             let mut ticks = Vec::with_capacity(m.closed);
             for i in 0..=last {
                 ticks.extend_from_slice(part(i));
             }
+            sample::interval(queue, &ticks[..=n]);
             sum(queue, &m.marks[..n], &ticks);
             sample::extra_pages(last);
         }

@@ -261,7 +261,10 @@ fn main() -> Result<()> {
             disasm,
         } => shader::run(paths, verbose || disasm, disasm),
         Command::WarmCatalog { cache } => {
-            let cache = cache.canonicalize()?;
+            // Match Config::cache_subdir / cache_dir_at. On Windows canonicalize
+            // adds a verbatim path prefix and the manifest hashes the literal
+            // blob directory. Keep the same spelling as the real launch.
+            let cache = std::path::absolute(cache)?;
             let shaders = cache.join("shaders");
             let pipelines = cache.join("pipelines");
             anyhow::ensure!(

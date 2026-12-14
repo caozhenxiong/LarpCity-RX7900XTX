@@ -1,4 +1,4 @@
-//! Opt06 title-list times and the existing host queue clock. Never wait
+//! Short title-list times and the existing host queue clock. Never wait
 //! for the card or infer exclusive shader times from these stretches.
 use super::super::{DRAWS, SUMS, Sum, WorkTicks};
 use std::collections::HashMap;
@@ -70,6 +70,7 @@ fn rank(window: u8, queue: usize, kind: &str, entries: HashMap<&str, Sum>, scale
     }
     let mut items: Vec<_> = entries.into_iter().collect();
     items.sort_unstable_by_key(|(k, s)| (std::cmp::Reverse(s.ticks), *k));
+    let tag = super::tag();
     let mut tail = 0u64;
     let mut rows = Vec::new();
     for (index, (key, s)) in items.iter().enumerate() {
@@ -85,7 +86,7 @@ fn rank(window: u8, queue: usize, kind: &str, entries: HashMap<&str, Sum>, scale
         ));
     }
     tracing::info!(
-        "Opt06 GPU rank window={window} queue={queue} kind={kind} keys={} tail_ms={:.6} top={}",
+        "{tag} GPU rank window={window} queue={queue} kind={kind} keys={} tail_ms={:.6} top={}",
         items.len(),
         tail as f64 * scale,
         rows.join(",")
@@ -93,6 +94,7 @@ fn rank(window: u8, queue: usize, kind: &str, entries: HashMap<&str, Sum>, scale
 }
 
 pub(super) fn emit(window: u8, frames: f64, draws: f64, transition: bool, missed: u64) {
+    let tag = super::tag();
     let pages = PAGES.swap(0, Ordering::Relaxed);
     let alloc_failed = FAILURES.swap(0, Ordering::Relaxed);
     let (count, total) = std::mem::take(&mut *CLOCK.lock().unwrap_or_else(|e| e.into_inner()));
@@ -101,7 +103,7 @@ pub(super) fn emit(window: u8, frames: f64, draws: f64, transition: bool, missed
     let [vb, ib, words, checks, signals] = SAVED.each_ref().map(|n| n.swap(0, Ordering::Relaxed));
     let heavy = u8::from(!transition && draws.is_finite() && draws.round_ties_even() >= 9000.0);
     tracing::info!(
-        "Opt06 GPU coverage window={window} frames={frames:.0} draws={draws:.0} heavy={heavy} transition={transition} \
+        "{tag} GPU coverage window={window} frames={frames:.0} draws={draws:.0} heavy={heavy} transition={transition} \
          missed={missed} extra_pages={pages} alloc_failed={alloc_failed} clock_frames={count:.0} \
          idle_ms={idle:.4} behind_ms={behind:.4} submit_wait_ms={stood:.4} concurrent_ms={both:.4} \
          graphics_wait_ms={graphics:.4} compute_wait_ms={compute:.4} \
@@ -142,7 +144,7 @@ pub(super) fn emit(window: u8, frames: f64, draws: f64, transition: bool, missed
             }
         }
         tracing::info!(
-            "Opt06 GPU spans window={window} queue={queue} stretches={stretches} \
+            "{tag} GPU spans window={window} queue={queue} stretches={stretches} \
              graphics_ms={:.6} compute_ms={:.6} upscale_ms={:.6} rt_build_ms={:.6} \
              texture_ms={:.6} layer_ms={:.6} other_ms={:.6}",
             ms(work.draws),
@@ -157,7 +159,7 @@ pub(super) fn emit(window: u8, frames: f64, draws: f64, transition: bool, missed
         rank(window, queue, "compute", dispatches, scale);
     }
     if !reported {
-        tracing::warn!("Opt06 GPU unavailable window={window} no completed title timestamps");
+        tracing::warn!("{tag} GPU unavailable window={window} no completed title timestamps");
     }
 }
 
