@@ -35,6 +35,22 @@ static SERIES: AtomicU64 = AtomicU64::new(0);
 static GLOBALS: [AtomicU64; 2] = [const { AtomicU64::new(0) }; 2];
 static EARLY: [AtomicU64; 5] = [const { AtomicU64::new(0) }; 5];
 
+static SCOPES: [AtomicU64; 3] = [const { AtomicU64::new(0) }; 3];
+
+#[inline]
+pub(crate) fn copy_tiles_scope(global_skipped: bool) {
+    if super::opt13() {
+        SCOPES[usize::from(global_skipped)].fetch_add(1, Relaxed);
+    }
+}
+
+#[inline]
+pub(crate) fn async_covered() {
+    if super::opt13() {
+        SCOPES[2].fetch_add(1, Relaxed);
+    }
+}
+
 pub(crate) fn early_busy() {
     if opt07() {
         EARLY[4].fetch_add(1, Relaxed);
@@ -116,6 +132,7 @@ pub(super) fn report(draws: f64, frames: f64, transition: bool) {
     let tag = super::tag();
     let [globals, folded] = GLOBALS.each_ref().map(|v| v.swap(0, Relaxed));
     let [early, requests, bytes, lead, busy] = EARLY.each_ref().map(|v| v.swap(0, Relaxed));
+    let [tiles, scoped, covered] = SCOPES.each_ref().map(|v| v.swap(0, Relaxed));
     for (queue, s) in STATS.iter().enumerate() {
         let batches = s.batches.swap(0, Relaxed);
         let lists = s.lists.swap(0, Relaxed);
@@ -133,7 +150,8 @@ pub(super) fn report(draws: f64, frames: f64, transition: bool) {
              clock_frames={n:.0} idle_ms={idle:.4} host_wait_ms={host_wait:.4} both_ready_ms={ready:.4} \
              gfx_wait_ms={gfx_wait:.4} async_wait_ms={async_wait:.4} \
              host_multi_globals={globals} host_folded_globals={folded} host_early_batches={early} \
-             host_early_requests={requests} host_early_bytes={bytes} host_early_lead_us={lead} host_early_busy={busy}"
+             host_early_requests={requests} host_early_bytes={bytes} host_early_lead_us={lead} host_early_busy={busy} \
+             host_tile_same={tiles} host_tile_scoped={scoped} host_async_covered={covered}"
         );
     }
 }

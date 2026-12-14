@@ -18,7 +18,7 @@ const OTHER: [&str; 2] = ["layer: Opt07 graphics test", "layer: Opt07 compute te
 fn opt07_sample_on_dual_queues() {
     larp_core::logging::init();
     assert!(requested() && paged() && !active() && !times());
-    assert!(matches!(tag(), "Opt07" | "Opt10"));
+    assert!(matches!(tag(), "Opt07" | "Opt10" | "Opt13"));
     let host = crate::host::host().expect("D3D12 device");
     // SAFETY: plain device object creation. Each real host queue gets a
     // separate fence with independent signal values.

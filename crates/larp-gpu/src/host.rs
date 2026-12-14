@@ -95,9 +95,8 @@ pub(crate) struct Host {
     /// fence, signalled behind each send.
     copy_queue: ID3D12CommandQueue,
     copy_fence: ID3D12Fence,
-    /// The last value signalled on `copy_fence` (sent under the submission
-    /// lock).
-    copy_sent: std::sync::atomic::AtomicU64,
+    /// Which COPY work the fence covers, under the submission lock.
+    copy_progress: copy_fence::CopyFence,
     /// Per host queue, the value of `copy_fence` it was told to wait for
     /// last, or found reached ([`Host::behind_copies`]).
     copy_waited: Mutex<[u64; 2]>,
@@ -527,11 +526,6 @@ fn keep_copy(number: u64, (lease, list): Small) {
     COPY_LISTS.lock().unwrap_or_else(|e| e.into_inner()).push((number, Some(lease), list));
 }
 
-/// Copies were sent to the copy queue ([`Host::copy_send`]) that its fence
-/// is not yet signalled behind: signalled where the next host submission's
-/// queue goes behind them ([`Host::behind_copies`]).
-static COPIES_UNSIGNALLED: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
-
 /// Since the last frame line: host submissions whose queue was to go behind
 /// copies of the copy queue it was not behind yet ([`Host::behind_copies`]),
 /// and of them those for which the copy queue had not reached them (a wait
@@ -546,7 +540,7 @@ static COPY_COUNTS: [std::sync::atomic::AtomicU64; 2 * COPY_CLASSES + 2] =
 const COPY_LIST_COUNT: usize = 2 * COPY_CLASSES;
 const COPY_SIGNAL_COUNT: usize = 2 * COPY_CLASSES + 1;
 
-/// What a copy on the copy queue carries (for the counts only).
+/// What a copy on the copy queue carries (for counts and tile-unmap ordering).
 #[derive(Clone, Copy)]
 #[repr(usize)]
 pub(crate) enum CopyClass {
@@ -644,6 +638,7 @@ impl Spans {
     }
 }
 
+mod copy_fence;
 mod copy_stream;
 mod dependencies;
 mod sync_plan;
@@ -3408,7 +3403,7 @@ fn create() -> windows::core::Result<Host> {
             sends_at: std::sync::atomic::AtomicU64::new(0),
             copy_queue,
             copy_fence,
-            copy_sent: std::sync::atomic::AtomicU64::new(0),
+            copy_progress: copy_fence::CopyFence::default(),
             copy_waited: Mutex::new([0; 2]),
             tiles_fence,
             tiles_sent: std::sync::atomic::AtomicU64::new(0),
@@ -5890,7 +5885,7 @@ impl Touch {
             t.card.extend(plan.ranges.iter().map(|r| Arc::as_ptr(&r.shadow) as usize));
         }
         for ranges in t.reads.values_mut().chain(t.writes.values_mut()).chain(t.steps.values_mut()) {
-            *ranges = crate::shadow::joined(std::mem::take(ranges));
+            compact_ranges(ranges);
         }
         t
     }
@@ -6926,15 +6921,18 @@ fn touches_other(
 /// `ranges` with `more`, in order, joined where they overlap or touch.
 fn join_ranges(ranges: &mut Vec<(usize, usize)>, more: impl IntoIterator<Item = (usize, usize)>) {
     ranges.extend(more.into_iter().filter(|r| r.0 < r.1));
+    compact_ranges(ranges);
+}
+
+fn compact_ranges(ranges: &mut Vec<(usize, usize)>) {
     ranges.sort_unstable();
-    let mut out: Vec<(usize, usize)> = Vec::with_capacity(ranges.len());
-    for &(from, to) in ranges.iter() {
-        match out.last_mut() {
-            Some(last) if from <= last.1 => last.1 = last.1.max(to),
-            _ => out.push((from, to)),
+    ranges.dedup_by(|next, kept| {
+        if next.0 > kept.1 {
+            return false;
         }
-    }
-    *ranges = out;
+        kept.1 = kept.1.max(next.1);
+        true
+    });
 }
 
 /// `(owner, from, to)` ranges joined per `owner` where they overlap or touch.
@@ -6944,14 +6942,34 @@ fn join_copy_ranges(
 ) {
     ranges.extend(more.into_iter().filter(|r| r.1 < r.2));
     ranges.sort_unstable();
-    let mut out: Vec<(usize, usize, usize)> = Vec::with_capacity(ranges.len());
-    for &(owner, from, to) in ranges.iter() {
-        match out.last_mut() {
-            Some(last) if last.0 == owner && from <= last.2 => last.2 = last.2.max(to),
-            _ => out.push((owner, from, to)),
+    ranges.dedup_by(|next, kept| {
+        if next.0 != kept.0 || next.1 > kept.2 {
+            return false;
         }
-    }
-    *ranges = out;
+        kept.2 = kept.2.max(next.2);
+        true
+    });
+}
+
+#[cfg(test)]
+#[test]
+fn relay_range_compaction_preserves_coverage_in_the_original_storage() {
+    let old = [(35, 35), (60, 65), (6, 9), (31, 37), (16, 28), (3, 6)];
+    let more = [(20, 40), (1, 3), (11, 11), (5, 4), (30, 38), (64, usize::MAX)];
+    let expected = crate::shadow::joined(old.into_iter().chain(more.into_iter().filter(|&(a, b)| a < b)).collect());
+    let mut ranges = Vec::with_capacity(old.len() + more.len());
+    ranges.extend(old);
+    let storage = ranges.as_ptr();
+    join_ranges(&mut ranges, more);
+    assert_eq!(ranges, expected);
+    assert_eq!(ranges.as_ptr(), storage);
+
+    let mut copies = Vec::with_capacity(8);
+    copies.extend([(1, 4, 8), (2, 1, 20), (3, 25, 28), (1, 0, 3)]);
+    let storage = copies.as_ptr();
+    join_copy_ranges(&mut copies, [(1, 3, 4), (1, 5, 15), (3, 28, 30), (1, 35, 35)]);
+    assert_eq!(copies, [(1, 0, 15), (2, 1, 20), (3, 25, 30)]);
+    assert_eq!(copies.as_ptr(), storage);
 }
 
 /// Whether anything is in the air.
@@ -8656,7 +8674,7 @@ impl Host {
                     }
                 }
                 COPY_COUNTS[COPY_LIST_COUNT].fetch_add(1, Ordering::Relaxed);
-                COPIES_UNSIGNALLED.store(true, Ordering::Relaxed);
+                self.copy_progress.sent(local[2 * CopyClass::Pieces as usize] != 0);
                 return;
             }
             // Reuse the already-open base list for the first fallback run.
@@ -8687,7 +8705,7 @@ impl Host {
                 }
             }
             COPY_COUNTS[COPY_LIST_COUNT].fetch_add(1, Ordering::Relaxed);
-            COPIES_UNSIGNALLED.store(true, Ordering::Relaxed);
+            self.copy_progress.sent(local[2 * CopyClass::Pieces as usize] != 0);
         }
     }
 
@@ -8695,16 +8713,16 @@ impl Host {
     /// work so [`Host::copy_queue`] can advance and signal concurrently with
     /// CPU submission preparation. Called under the submission lock, as
     /// [`Host::copy_send`] is.
-    fn signal_copies(&self) {
-        if COPIES_UNSIGNALLED.load(Ordering::Relaxed) && COPIES_UNSIGNALLED.swap(false, Ordering::Relaxed) {
-            let value = self.copy_sent.load(Ordering::Acquire) + 1;
-            // SAFETY: our queue and its fence.
-            if let Err(e) = unsafe { self.copy_queue.Signal(&self.copy_fence, value) } {
-                fail(format_args!("the copy queue's fence could not be signalled ({e})"));
-            }
-            self.copy_sent.store(value, Ordering::Release);
-            COPY_COUNTS[COPY_SIGNAL_COUNT].fetch_add(1, Ordering::Relaxed);
+    fn signal_copies(&self) -> u64 {
+        self.copy_progress.signal(|value| self.signal_copy_fence(value))
+    }
+
+    fn signal_copy_fence(&self, value: u64) {
+        // SAFETY: our queue and its fence.
+        if let Err(e) = unsafe { self.copy_queue.Signal(&self.copy_fence, value) } {
+            fail(format_args!("the copy queue's fence could not be signalled ({e})"));
         }
+        COPY_COUNTS[COPY_SIGNAL_COUNT].fetch_add(1, Ordering::Relaxed);
     }
 
     /// Host queue `queue` runs nothing sent to it from here on before the
@@ -8717,13 +8735,16 @@ impl Host {
     /// under the lock of [`Host::copy_waited`], so that whatever any thread
     /// sends to the queue after it returns is behind the copies.
     fn behind_copies(&self, queue: usize) {
-        self.signal_copies();
-        let value = self.copy_sent.load(Ordering::Acquire);
         let mut waited = self.copy_waited.lock().unwrap_or_else(|e| e.into_inner());
-        if value <= waited[queue] {
+        self.order_copy(queue, &mut waited[queue]);
+    }
+
+    fn order_copy(&self, queue: usize, waited: &mut u64) {
+        let value = self.signal_copies();
+        if value <= *waited {
             return;
         }
-        waited[queue] = value;
+        *waited = value;
         COPY_WAITS[0].fetch_add(1, Ordering::Relaxed);
         // SAFETY: a plain query.
         if unsafe { self.copy_fence.GetCompletedValue() } >= value {
@@ -9345,7 +9366,7 @@ impl Host {
         // ([`Host::graphics_send`]): the newest, and the host copies they
         // name (`None`: one of them is not known). Taken before the order of
         // the queue is held, which the line's lock must not be taken under.
-        let air = self.flights(crate::queues::COMPUTE, FlightScope::Sends, |flights, _| {
+        let air = self.flights(crate::queues::COMPUTE, FlightScope::Sends, None, |flights, _| {
             let mut latest = None;
             let mut named: Option<FastSet<usize>> = Some(FastSet::default());
             for flight in flights {
@@ -10638,16 +10659,16 @@ impl Host {
         Ok((marks, last))
     }
 
-    /// Whether host queue `of` still has work signalled above `floor` that
-    /// the card has not completed, checked without taking the `waited` or line locks.
-    fn has_flights(&self, of: usize, floor: u64) -> bool {
+    /// The completed fence to use for a following dependency scan, if the
+    /// queue still has relevant work. Reuse the query after building `Touch`.
+    fn pending_flights(&self, of: usize, floor: u64) -> Option<u64> {
         let latest = self.signalled[of].load(Ordering::Acquire);
         if latest <= floor {
-            return false;
+            return None;
         }
         // SAFETY: a plain query.
         let done = unsafe { self.fences[of].GetCompletedValue() };
-        latest > floor.max(done)
+        (latest > floor.max(done)).then_some(done)
     }
 
     /// The other queue's relevant flights, oldest first. The callback
@@ -10656,6 +10677,7 @@ impl Host {
         &self,
         of: usize,
         scope: FlightScope,
+        completed: Option<u64>,
         inspect: impl FnOnce(Flights<'_>, u64) -> Option<R>,
     ) -> Option<R> {
         let latest = self.signalled[of].load(Ordering::Acquire);
@@ -10667,8 +10689,8 @@ impl Host {
         if latest <= floor {
             return None;
         }
-        // SAFETY: a plain query.
-        let done = unsafe { self.fences[of].GetCompletedValue() };
+        // SAFETY: a plain query, when we did not already make one.
+        let done = completed.unwrap_or_else(|| unsafe { self.fences[of].GetCompletedValue() });
         let floor = floor.max(done);
         if latest <= floor {
             return None;
@@ -10686,7 +10708,7 @@ impl Host {
     /// marked for the compute queue's lists ([`Host::sends_signal`]).
     fn graphics_send(&self, kind: usize, touches: impl Fn(&Touch) -> bool) {
         self.sends_made.store(true, Ordering::Relaxed);
-        let decided = self.flights(crate::queues::COMPUTE, FlightScope::Sends, |flights, _| {
+        let decided = self.flights(crate::queues::COMPUTE, FlightScope::Sends, None, |flights, _| {
             let mut latest = None;
             let mut named = false;
             for flight in flights {
@@ -10721,7 +10743,7 @@ impl Host {
     /// Tile mappings of reserved buffers (`crate::sparse`) go to the
     /// graphics queue ahead of the submission's lists: `send` puts them on
     /// the queue it is given. With `unmaps` (mappings taken out) the queue
-    /// goes behind every copy-queue write sent so far and every compute
+    /// goes behind every piece upload sent so far and every compute
     /// flight ([`Host::behind_copies`], [`Host::graphics_send`]): a list
     /// that holds nothing of the tiles may still read or write them there.
     /// New mappings need no wait: nothing sent before them reaches their
@@ -10730,7 +10752,15 @@ impl Host {
     pub(crate) fn tiles_send(&self, unmaps: bool, send: impl FnOnce(&ID3D12CommandQueue)) {
         Self::send_tile_mappings(
             unmaps,
-            || self.behind_copies(crate::queues::GRAPHICS),
+            || {
+                let queue = crate::queues::GRAPHICS;
+                let mut waited = self.copy_waited.lock().unwrap_or_else(|e| e.into_inner());
+                let bypassed = self.copy_progress.unmap_is_covered(waited[queue]);
+                crate::cardzones::sample::observe::copy_tiles_scope(bypassed);
+                if !bypassed {
+                    self.order_copy(queue, &mut waited[queue]);
+                }
+            },
             || self.graphics_send(crate::queues::SEND_TILES, |_| false),
             || self.sends_made.store(true, Ordering::Relaxed),
             || crate::submitzones::host(|| send(&self.queues[crate::queues::GRAPHICS])),
@@ -10812,9 +10842,9 @@ impl Host {
     /// whose copy back takes a texture to a copy layout that the lists may
     /// reach so ([`bracketed`]). `floor` is the compute queue's fence value
     /// the title's waits put them behind ([`Host::title_ordered`]).
-    fn graphics_lists(&self, g: &Touch, floor: u64) {
+    fn graphics_lists(&self, g: &Touch, floor: u64, completed: Option<u64>) {
         use crate::queues::{COMPUTE, GRAPHICS};
-        let Some(deps) = self.flights(COMPUTE, FlightScope::Dependencies(floor), |flights, covered| {
+        let Some(deps) = self.flights(COMPUTE, FlightScope::Dependencies(floor), completed, |flights, covered| {
             across(g, flights.map(|f| (f.fence, f.touch_ref())), covered, floor)
         })
         else {
@@ -10852,11 +10882,10 @@ impl Host {
     /// a tie, then a setup list's, the sends', what both touch). `floor` is
     /// the graphics queue's fence value the title's waits put them behind
     /// ([`Host::title_ordered`]).
-    fn compute_lists(&self, c: &Touch, title: u64, floor: u64, setup: bool) {
+    fn compute_lists(&self, c: &Touch, mut need: (u64, usize), floor: u64, completed: Option<u64>) {
         use crate::queues::{COMPUTE, GRAPHICS};
-        let mut need = self.compute_base_wait(title, setup);
         let mut found = [0; 2];
-        if let Some(deps) = self.flights(GRAPHICS, FlightScope::Dependencies(floor), |flights, covered| {
+        if let Some(deps) = self.flights(GRAPHICS, FlightScope::Dependencies(floor), completed, |flights, covered| {
             across(c, flights.map(|f| (f.fence, f.touch_ref())), covered, floor)
         }) {
             crate::queues::unordered(COMPUTE, deps.unordered);
@@ -10871,13 +10900,6 @@ impl Host {
         if found != [0; 2] {
             crate::queues::untold_textures(COMPUTE, found, waited);
         }
-    }
-
-    /// Fast path for [`Host::compute_lists`] when [`Host::has_flights`] saw
-    /// no graphics flights above `floor`, avoiding building a [`Touch`].
-    fn compute_lists_no_flights(&self, title: u64, setup: bool) {
-        let (value, why) = self.compute_base_wait(title, setup);
-        self.order(crate::queues::COMPUTE, value, why);
     }
 
     fn compute_base_wait(&self, title: u64, setup: bool) -> (u64, usize) {
@@ -11063,7 +11085,7 @@ impl Host {
             for key in textures {
                 touch.textures.insert(key, TexUse { write: false, bracket: true });
             }
-            self.graphics_lists(&touch, 0);
+            self.graphics_lists(&touch, 0, None);
         }
         let fence = crate::submitzones::host(|| {
             self.send_lists(&mut submitted, crate::queues::GRAPHICS, &[list.list.cast().ok()])
@@ -11580,15 +11602,16 @@ impl Host {
             if own {
                 let t = Box::new(Touch::of(runs, card.as_ref(), &noted, from));
                 if queue == crate::queues::GRAPHICS {
-                    self.graphics_lists(&t, floor);
+                    self.graphics_lists(&t, floor, None);
                 } else {
-                    self.compute_lists(&t, after[crate::queues::GRAPHICS], floor, setup);
+                    let need = self.compute_base_wait(after[crate::queues::GRAPHICS], setup);
+                    self.compute_lists(&t, need, floor, None);
                 }
                 Some(FlightTouch::Ready(t))
             } else if queue == crate::queues::GRAPHICS {
-                if self.has_flights(crate::queues::COMPUTE, floor) {
+                if let Some(done) = self.pending_flights(crate::queues::COMPUTE, floor) {
                     let t = Box::new(Touch::of(runs, card.as_ref(), &noted, from));
-                    self.graphics_lists(&t, floor);
+                    self.graphics_lists(&t, floor, Some(done));
                     Some(FlightTouch::Ready(t))
                 } else {
                     Some(FlightTouch::Pending {
@@ -11597,17 +11620,28 @@ impl Host {
                         built: std::sync::OnceLock::new(),
                     })
                 }
-            } else if self.has_flights(crate::queues::GRAPHICS, floor) {
-                let t = Box::new(Touch::of(runs, card.as_ref(), &noted, from));
-                self.compute_lists(&t, after[crate::queues::GRAPHICS], floor, setup);
-                Some(FlightTouch::Ready(t))
             } else {
-                self.compute_lists_no_flights(after[crate::queues::GRAPHICS], setup);
-                Some(FlightTouch::Pending {
-                    noted,
-                    from,
-                    built: std::sync::OnceLock::new(),
-                })
+                let need = self.compute_base_wait(after[crate::queues::GRAPHICS], setup);
+                let latest = self.signalled[crate::queues::GRAPHICS].load(Ordering::Acquire);
+                let covered = dependencies::compute_covered(floor, latest, need.0, cfg!(feature = "diagnostics"));
+                let done = if covered {
+                    crate::cardzones::sample::observe::async_covered();
+                    None
+                } else {
+                    self.pending_flights(crate::queues::GRAPHICS, floor)
+                };
+                if let Some(done) = done {
+                    let t = Box::new(Touch::of(runs, card.as_ref(), &noted, from));
+                    self.compute_lists(&t, need, floor, Some(done));
+                    Some(FlightTouch::Ready(t))
+                } else {
+                    self.order(crate::queues::COMPUTE, need.0, need.1);
+                    Some(FlightTouch::Pending {
+                        noted,
+                        from,
+                        built: std::sync::OnceLock::new(),
+                    })
+                }
             }
         } else {
             None

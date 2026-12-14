@@ -69,7 +69,7 @@ pub(crate) fn adapter_name(host: &Host) -> String {
 
 #[test]
 #[ignore = "requires a D3D12 adapter with graphics and copy queues"]
-fn sparse_unmap_waits_for_pending_copies() {
+fn sparse_unmap_waits_for_pieces_but_not_unrelated_uploads() {
     let host = host().expect("a D3D12 device with enhanced barriers");
     println!("D3D12 adapter: {}", adapter_name(host));
     let _submission = host.submitted.lock().unwrap();
@@ -77,10 +77,9 @@ fn sparse_unmap_waits_for_pending_copies() {
     let progress: ID3D12Fence =
         unsafe { host.device.CreateFence(0, D3D12_FENCE_FLAG_NONE) }.unwrap();
 
-    // Publish the queued gate through the same fence as an outstanding upload.
-    COPIES_UNSIGNALLED.store(true, Ordering::Relaxed);
-    host.signal_copies();
-    let pending = host.copy_sent.load(Ordering::Acquire);
+    // Publish the queued gate through the fence of an outstanding piece upload.
+    host.copy_progress.sent(true);
+    let pending = host.signal_copies();
 
     host.tiles_send(false, |graphics| {
         unsafe { graphics.Signal(&progress, 1) }.unwrap()
@@ -102,6 +101,22 @@ fn sparse_unmap_waits_for_pending_copies() {
     drop(gate);
     wait_for_marker(&progress, 2);
     assert!(unsafe { host.copy_fence.GetCompletedValue() } >= pending);
+
+    let gate = QueueGate::on_queue(host, &host.copy_queue, Duration::from_secs(5));
+    host.copy_progress.sent(false);
+    let unrelated = host.signal_copies();
+    host.tiles_send(true, |graphics| {
+        unsafe { graphics.Signal(&progress, 3) }.unwrap()
+    });
+    wait_for_marker(&progress, 3);
+    assert!(gate.is_closed(), "an unmap waited for an unrelated upload");
+
+    host.behind_copies(crate::queues::GRAPHICS);
+    assert_eq!(host.copy_waited.lock().unwrap()[crate::queues::GRAPHICS], unrelated);
+    unsafe { host.queues[crate::queues::GRAPHICS].Signal(&progress, 4) }.unwrap();
+    assert_eq!(unsafe { progress.GetCompletedValue() }, 3);
+    drop(gate);
+    wait_for_marker(&progress, 4);
 }
 
 fn wait_for_marker(fence: &ID3D12Fence, value: u64) {

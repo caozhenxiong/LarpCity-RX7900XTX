@@ -28,6 +28,13 @@ impl Scope {
     }
 }
 
+/// The already-required wait covers every graphics flight, so texture and
+/// range checks cannot advance the compute queue's dependency. Detailed
+/// diagnostics may still compare hazards that the guest left unordered.
+pub(super) fn compute_covered(floor: u64, latest: u64, required: u64, diagnostics: bool) -> bool {
+    !diagnostics && floor < latest && latest <= required
+}
+
 /// An ordered, borrowed view of one queue's unfinished flights. The caller
 /// holds the line lock. The iterator does not materialize a flight's `Touch`.
 pub(super) struct Flights<'a> {
@@ -123,6 +130,15 @@ pub(super) fn across<'a>(
 mod tests {
     use super::*;
     use crate::host::TexUse;
+
+    #[test]
+    fn compute_scan_is_elided_only_when_a_base_wait_covers_every_newer_flight() {
+        assert!(compute_covered(1, 5, 5, false));
+        assert!(compute_covered(1, 5, 6, false));
+        assert!(!compute_covered(1, 6, 5, false));
+        assert!(!compute_covered(5, 5, 7, false));
+        assert!(!compute_covered(1, 5, 5, true));
+    }
 
     fn make_flight(queue: usize, fence: u64) -> Late {
         Late::Run(Flight {
