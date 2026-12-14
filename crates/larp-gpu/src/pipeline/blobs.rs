@@ -292,10 +292,39 @@ fn vkd3d_host() -> Option<&'static str> {
     .as_deref()
 }
 
+// A scored Opt67 Play run cannot teach the next leg its route. Leave the
+// native blob store and the independently validated fast manifest active.
+fn frozen_trial(request: Option<&str>, profile: Option<&str>, diag: Option<&str>, sizes: Option<&str>) -> bool {
+    matches!((request, profile, diag, sizes), (Some("1"), Some("base"), Some("0"), Some("1")))
+}
+
+fn history_frozen() -> bool {
+    static FROZEN: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *FROZEN.get_or_init(|| {
+        let var = |key: &str| std::env::var(key).ok();
+        cfg!(windows) && frozen_trial(
+            var("LARP_OPT67_FROZEN").as_deref(),
+            var("LARP_OPT56_MODE").as_deref(),
+            var("LARP_OPT55_DIAG").as_deref(),
+            var("LARP_OPT67_SIZES").as_deref(),
+        )
+    })
+}
+
+#[test]
+fn opt67_only_explicit_unsampled_play_freezes_the_history() {
+    let on = Some("1");
+    assert!(frozen_trial(on, Some("base"), Some("0"), on));
+    assert!(!frozen_trial(None, Some("base"), Some("0"), on));
+    assert!(!frozen_trial(on, Some("capture"), Some("0"), on));
+    assert!(!frozen_trial(on, Some("base"), on, on));
+    assert!(!frozen_trial(on, Some("base"), Some("0"), None));
+}
+
 /// Appends the title's creations the list on disk lacks
 /// (`super::created::save`), and says so.
 pub(crate) fn save_created() {
-    match super::created::save() {
+    match if history_frozen() { None } else { super::created::save() } {
         Some(Ok((new, listed))) if new > 0 => {
             tracing::debug!(new, listed, "pipeline creations: listed for the next start")
         }

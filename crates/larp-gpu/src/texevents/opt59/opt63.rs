@@ -29,11 +29,12 @@ const RAM_LOW: u64 = 5;
 const GROWTH: u64 = 6;
 const REFRESHING: u64 = 7;
 const STALE: u64 = 8;
+const RAM_MISSING: u64 = 9;
 static CHECK: AtomicU64 = AtomicU64::new(0);
-static DENIED: [AtomicU64; 9] = [const { AtomicU64::new(0) }; 9];
+static DENIED: [AtomicU64; 10] = [const { AtomicU64::new(0) }; 10];
 static REUSE: AtomicU64 = AtomicU64::new(0);
 
-fn classify(commit: Option<(u64, u64)>, vram: Option<(u64, u64)>, ram_ok: bool) -> u64 {
+fn classify(commit: Option<(u64, u64)>, vram: Option<(u64, u64)>, ram_ok: Option<bool>) -> u64 {
     let reserve = MAX_BYTES + texheap::BLOCK;
     let Some((used, limit)) = commit else { return COMMIT_MISSING };
     if limit.saturating_sub(used) < 512 * MIB + reserve {
@@ -43,17 +44,18 @@ fn classify(commit: Option<(u64, u64)>, vram: Option<(u64, u64)>, ram_ok: bool) 
     if target.saturating_sub(used) < reserve {
         return VRAM_LOW;
     }
-    if !ram_ok {
-        return RAM_LOW;
+    match ram_ok {
+        None => RAM_MISSING,
+        Some(false) => RAM_LOW,
+        Some(true) => OK,
     }
-    OK
 }
 
 fn sample() -> u64 {
     let reason = classify(
         host::system_commit(),
         cardmem::figures().map(|f| (f.used, f.target())),
-        host::host_ram_ok(),
+        host::host_ram_admission63(),
     );
     if reason == OK && !cardmem::may_grow(MAX_BYTES + texheap::BLOCK) {
         GROWTH
@@ -180,7 +182,7 @@ pub(super) fn report(report: u64) {
         "Opt63 prepare report={report} enabled={} commit_low={} commit_missing={} vram_low={} \
          vram_missing={} ram_low={} growth={} refreshing={} reuse={} oversize={} count_cap={} \
          bytes_cap={} late={} closed={} create_us={} adopt_us={} adopt_max_us={} abandoned={} \
-         queue_us={} stale={} timed={}",
+         queue_us={} stale={} timed={} ram_missing={}",
         u8::from(on),
         reason(COMMIT_LOW),
         reason(COMMIT_MISSING),
@@ -201,7 +203,8 @@ pub(super) fn report(report: u64) {
         take(&ABANDONED),
         take(&QUEUE_US),
         reason(STALE),
-        u8::from(on && crate::opt56::diagnose())
+        u8::from(on && crate::opt56::diagnose()),
+        reason(RAM_MISSING)
     );
 }
 
@@ -214,15 +217,16 @@ mod tests {
         let reserve = MAX_BYTES + texheap::BLOCK;
         let commit = Some((5, 5 + 512 * MIB + reserve));
         let vram = Some((5, 5 + reserve));
-        assert_eq!(classify(commit, vram, true), OK);
-        assert_eq!(classify(None, vram, true), COMMIT_MISSING);
-        assert_eq!(classify(commit, None, true), VRAM_MISSING);
-        assert_eq!(classify(commit, vram, false), RAM_LOW);
+        assert_eq!(classify(commit, vram, Some(true)), OK);
+        assert_eq!(classify(None, vram, Some(true)), COMMIT_MISSING);
+        assert_eq!(classify(commit, None, Some(true)), VRAM_MISSING);
+        assert_eq!(classify(commit, vram, Some(false)), RAM_LOW);
+        assert_eq!(classify(commit, vram, None), RAM_MISSING);
         for (budget, reason) in [(Some((6, 5 + 512 * MIB + reserve)), COMMIT_LOW), (None, COMMIT_MISSING)] {
-            assert_eq!(classify(budget, vram, true), reason);
+            assert_eq!(classify(budget, vram, Some(true)), reason);
             assert!(!super::super::room(budget, vram, true));
         }
-        assert_eq!(classify(commit, Some((6, 5 + reserve)), true), VRAM_LOW);
+        assert_eq!(classify(commit, Some((6, 5 + reserve)), Some(true)), VRAM_LOW);
     }
 
     #[test]

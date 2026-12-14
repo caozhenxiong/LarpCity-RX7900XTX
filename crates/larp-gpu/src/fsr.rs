@@ -176,6 +176,7 @@ pub fn version(library: ffx::Library) -> Option<String> {
 /// releases its resources at once.
 struct Runtime {
     epoch67: u64,
+    recorded_epoch: u64,
     /// The runtime that made it.
     library: ffx::Library,
     /// One caller at a time (`crate::ffx::Api`).
@@ -329,7 +330,9 @@ pub(crate) fn create(library: ffx::Library, desc: *const u8) -> (Context, u32) {
         return refused("the runtime refused it", result);
     }
     CREATED.fetch_add(1, Relaxed);
-    crate::cardzones::opt66_context(title.max_render, title.max_upscale);
+    // Opt67 recheck is independently switchable. Never use its zero
+    // sentinel to tag successful recordings in formal Play runs.
+    let recorded_epoch = if library == ffx::Library::Amd { crate::cardzones::opt66_context() } else { 0 };
     let epoch67 = crate::opt67::created(title.max_render, title.max_upscale);
     let running = ffx::provider(library, &mut context);
     tracing::info!(
@@ -348,7 +351,7 @@ pub(crate) fn create(library: ffx::Library, desc: *const u8) -> (Context, u32) {
         "{name}: the title's upscaler context made"
     );
     *RUNNING[library as usize].lock().unwrap_or_else(|e| e.into_inner()) = running;
-    (Context { runtime: Some(Arc::new(Runtime { epoch67, library, context: Mutex::new(context) })) }, ffx::OK)
+    (Context { runtime: Some(Arc::new(Runtime { epoch67, recorded_epoch, library, context: Mutex::new(context) })) }, ffx::OK)
 }
 
 /// `ffxQuery` on an FSR context: the jitter phase count, jitter offset and
@@ -424,10 +427,14 @@ pub(crate) fn dispatch(ctx: &Context, ctx_flags: u32, desc: *const u8, title_lis
     // SAFETY: the title's description of this type.
     let title = unsafe { desc.cast::<DispatchUpscale>().read_unaligned() };
     let Some(runtime) = ctx.runtime.clone() else {
+        crate::cardzones::sample::opt66::missed(false);
         SKIPPED.fetch_add(1, Relaxed);
         return ffx::ERROR;
     };
-    let Some(api) = ffx::api(runtime.library) else { return ffx::ERROR };
+    let Some(api) = ffx::api(runtime.library) else {
+        crate::cardzones::sample::opt66::missed(false);
+        return ffx::ERROR;
+    };
     let mut code = ffx::ERROR;
     let mut ran = false;
     crate::list::with_state(title_list, |list, state| {
@@ -493,16 +500,23 @@ pub(crate) fn dispatch(ctx: &Context, ctx_flags: u32, desc: *const u8, title_lis
         for &(i, from, to) in moved.iter().flatten() {
             crate::barriers::title_transition(list, named[i] as usize, u32::MAX, to, from);
         }
-        let Some(result) = result else { return };
+        let Some(result) = result else {
+            crate::cardzones::sample::opt66::missed(false);
+            return;
+        };
         // The runtime left the list in a state of its own.
         state.after_foreign(list);
         // The list's run needs the context: destroyed only after it.
         list.hold(Box::new(runtime.clone()));
         if result != ffx::OK {
+            crate::cardzones::sample::opt66::missed(true);
             once_failed("dispatching", result);
             crate::cardzones::own(list, crate::cardzones::AFTER_UPSCALER);
             return;
         }
+        // Only a successful recorded dispatch has usable sizes. This
+        // does not assert that the list executed or the image reached scanout.
+        crate::cardzones::sample::opt66::recorded(runtime.recorded_epoch, title.render, title.upscale);
         EVALUATED.fetch_add(1, Relaxed);
         code = ffx::OK;
         // The frame's depth, motion vectors and camera, for the frame
@@ -528,6 +542,7 @@ pub(crate) fn dispatch(ctx: &Context, ctx_flags: u32, desc: *const u8, title_lis
         crate::cardzones::own(list, crate::cardzones::AFTER_UPSCALER);
     });
     if !ran {
+        crate::cardzones::sample::opt66::missed(false);
         SKIPPED.fetch_add(1, Relaxed);
     }
     code

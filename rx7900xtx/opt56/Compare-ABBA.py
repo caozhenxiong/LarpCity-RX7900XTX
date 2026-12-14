@@ -36,6 +36,103 @@ def unique(items, key):
     return result
 
 
+def fields(line):
+    pairs = re.findall(r"(?:^|\s)([a-z][a-z0-9_]*)=(\S+)", line)
+    require(len(dict(pairs)) == len(pairs), "duplicate telemetry fields")
+    return dict(pairs)
+
+
+def records(log, label):
+    return [fields(m[1]) for m in re.finditer(rf"\b{re.escape(label)} ([^\r\n]+)", log)]
+
+
+def only(log, label):
+    found = records(log, label)
+    require(len(found) == 1, f"expected one {label}")
+    return found[0]
+
+
+def checked_trial(stem, meta, log, expected):
+    """Verify the real cache preparation, effective runtime flags and FSR evidence."""
+    bundle = expected in {"bundle_a", "bundle_b"}
+    baseline = expected == "bundle_a"
+    require(meta.get("frozen") == meta.get("frozen_verified") == meta.get("sizes67") == "1"
+            and meta.get("baseline67") == str(int(baseline)) and meta.get("learnpso") == "1",
+            "requires the matching -FrozenTrial Play leg and verified history")
+    require(re.fullmatch("[0-9a-f]{32}", meta.get("freeze_id", "")), "missing trial ID")
+    for key in ("history_sha256", "controls_sha256", "data_sha256", "warm_sha256"):
+        require(re.fullmatch("[0-9a-f]{64}", meta.get(key, "")), f"invalid {key}")
+    require(1 <= int(meta["hot_keys"]) <= 24, "invalid frozen priority count")
+    require(not re.search(r"0x8007000e|did not finish suspending|device removed|Opt61 lifecycle phase=timeout"
+                          r"|Opt6[246] (?:gap|capture|phases) |Opt58 (?:dispatch|indirect) ", log, re.I),
+            "capture, device error or incomplete shutdown")
+
+    launch = re.findall(r"(?m)^launch\s+(.+)$", log)
+    require(len(launch) == 1, "missing launch evidence")
+    actual = dict(re.findall(r"\b(LARP_[A-Z0-9_]+)=(\S+)", launch[0]))
+    require(actual.get("LARP_OPT67_SIZES") == actual.get("LARP_OPT67_FROZEN") == "1",
+            "trial runtime mismatch")
+    for key in ("drain61", "gaps62", "prepare63", "phases64", "pso65", "late66", "recheck67"):
+        flag = meta.get(key)
+        require(flag in {"0", "1"} and actual.get(f"LARP_OPT{key[-2:]}_{key[:-2].upper()}") == flag,
+                f"trial runtime mismatch for {key}")
+        if key in {"gaps62", "phases64", "late66"}:
+            require(flag == "0", "capture armed")
+        elif bundle:
+            require(flag == str(int(not baseline)), "wrong bundle flags")
+    if meta["drain61"] == "1":
+        end = only(log, "Opt61 lifecycle phase=finish")
+        require(end.get("drained") == end.get("callback_done") == end.get("target_valid") == "1"
+                and end.get("deadline") == "0" and end.get("reason") == "target_met",
+                "unclean drain")
+    else:
+        require("Opt61 lifecycle phase=finish" not in log, "drain unexpectedly active")
+    conflicts = only(log, "Opt67 reads")
+    require(conflicts.get("stale") == conflicts.get("overlap") == "0", "ownership conflict in session")
+    check63 = meta["mip59"] == meta["prepare63"] == "1"
+    refresh = records(log, "Opt63 prepare")
+    require((not check63 or refresh) and all(r.get("enabled") == str(int(check63)) for r in refresh),
+            "Opt63 runtime mismatch")
+    require(bool(records(log, "Opt67 resources")) == (meta["recheck67"] == "1"), "resource check mismatch")
+
+    warm_bytes = Path(str(stem) + ".warm67.log").read_bytes()
+    require(hashlib.sha256(warm_bytes).hexdigest() == meta["warm_sha256"], "warm evidence changed")
+    warm = ANSI.sub("", warm_bytes.decode("utf-8-sig", "replace"))
+    require(not re.search(r"\sERROR\s|panicked at|0x8007000e|device removed", warm, re.I), "warmup error")
+    stores = re.findall(r"Offline pipeline store: [^\r\n]*[\\/](blobs-windows-v1-[a-f0-9]{64}-[a-f0-9]{16}-plain)\s*$",
+                        warm, re.M)
+    require(len(stores) == 1, "missing adapter or driver identity")
+    proof = only(warm, "Offline warmup")
+    require(int(proof["finished"]) > 0 and all(proof[k] == "0" for k in
+            ("new", "pending_writes", "skipped_bad", "guard_caught", "failures", "shader_misses")),
+            "incomplete cache preparation")
+    require(all(only(t, "Opt19 plan")["hot_keys"] == meta["hot_keys"] for t in (warm, log)),
+            "priority list not loaded")
+    made = only(log, "the title gets its input")
+    require(made["created_without_blob"] == made["shader_cache_misses"] == "0"
+            and int(made["manifest_skipped"]) > 0 and "pipeline warm manifest: loaded" in log,
+            "missing warm start or cache miss")
+    require(int(made["made"]) >= int(proof["finished"]), "incomplete pipeline catalog")
+    if meta["pso65"] == "1":
+        ident = only(log, "Opt65 identity")
+        require(ident["state"] == "match" and ident["id"] == only(warm, "Opt65 identity")["id"],
+                "profile warm identity mismatch")
+    else:
+        require(not records(log, "Opt65 identity"), "Opt65 unexpectedly active")
+    meta["_cache"] = (stores[0], proof["finished"], proof["omitted"])
+    return unique(records(log, "Opt67 sizes"), "report")
+
+
+def quality67(row, n):
+    require(row.get("source") == "fsr_record" and row.get("target") == "1"
+            and row.get("preset") == "quality" and row.get("render") == "2560x1440"
+            and row.get("output") == "3840x2160" and int(row["epoch"]) > 0
+            and all(row.get(k) == str(n) for k in ("frames", "covered", "success", "presents"))
+            and all(row.get(k) == "0" for k in ("missing", "failed", "duplicate", "mixed",
+                                                 "switched", "skipped")),
+            "invalid, switched or incomplete FSR evidence")
+
+
 def read(stem, expected):
     def text(ext):
         return Path(str(stem) + "." + ext).read_text(encoding="utf-8-sig")
@@ -51,7 +148,10 @@ def read(stem, expected):
         meta[name] = val.strip().lower()
     # Opt60/67 vary only mip preparation. All other switches, shader
     # settings and the exact warmup plan must be identical across the pair.
-    prepared = expected == "prepare"
+    leg = expected
+    prepared = expected in {"prepare", "bundle_a", "bundle_b"}
+    if expected in {"bundle_a", "bundle_b"}:
+        require(meta.get("edition") == "67", "bundle requires Opt67")
     if prepared:
         require(meta.get("edition") in {"60","67"}, "preparation requires Opt60/67")
         expected = "base"
@@ -87,11 +187,7 @@ def read(stem, expected):
         for name, key in (("prepare", "mip59"), ("mirror", "mirror59")):
             states = re.findall(rf"\bOpt59 {name} report=\d+ enabled=([01])\b", log)
             require(states and all(v == meta[key] for v in states), "Opt59 runtime mismatch")
-    if meta.get("edition") == "67":
-        require(all(meta.get(k) == "0" for k in ("gaps62", "phases64", "late66")), "capture armed")
-        require(not re.search(r"0x8007000E|did not finish suspending|Opt61 lifecycle phase=timeout", log), "incomplete shutdown")
-        if meta.get("drain61") == "1":
-            require(re.search(r"Opt61 lifecycle phase=finish [^\n]*drained=1", log), "missing drain")
+    sizes = checked_trial(stem, meta, log, leg) if meta.get("edition") == "67" else None
     win = unique(rows("windows"), "endUTC")
     queues = unique((q for q in rows("queues") if q["queue"] == "0"), "report")
     stream = unique(rows("stream"), "report")
@@ -113,6 +209,8 @@ def read(stem, expected):
             pending = None
     require(pending is None and len(frame_times) == len(queues), "incomplete frame windows")
     selected, start, last, seen = [], None, 0, set()
+    final = max((int(i) for i, q in queues.items() if int(q["draws"]) >= 5000), default=0)
+    epoch = None
     for i, (key, fps, draws, us) in enumerate(frame_times, 1):
         q, s = queues[str(i)], stream[str(i)]
         when = dt.datetime.fromisoformat(key.replace("Z", "+00:00")).timestamp()
@@ -134,12 +232,27 @@ def read(stem, expected):
                                              "configuredFrameGeneration")] ==
                     ["4.1.2", "2560x1440", "3840x2160", "quality", "off"], "different rendering settings")
             seconds = float(w["estSeconds"])
-        if n != len(us) or q["transition"].lower() != "false":
+        # A >500ms PSO stall also sets transition. Keep such frames when
+        # per-present FSR records prove the render epoch stayed unchanged.
+        if n != len(us) or (sizes is None and q["transition"].lower() != "false"):
             continue
         if start is None:
-            if draws < 5000 or (len(seen) == 1 and max(us) >= 500_000):
+            if draws < 5000 or (sizes is None and len(seen) == 1 and max(us) >= 500_000):
+                continue
+            if sizes is not None and len(seen) == 1 and sizes.get(str(i), {}).get("preset") == "switch" and sizes[str(i)].get("epoch") == "1":
                 continue
             start = when - seconds
+        if sizes is not None:
+            if i > final:
+                continue
+            size = sizes.get(str(i), {})
+            quality67(size, n)
+            epoch = epoch or size["epoch"]
+            require(size["epoch"] == epoch, "FSR epoch changed inside route")
+            if not selected:
+                start = when - sum(us) / 1e6
+            seconds = sum(us) / 1e6
+            require(seconds > 0, "empty frame interval")
         selected.append((when - start - seconds, when - start, draws, int(s["requests"]) / seconds,
                          seconds, us, w))
     require(selected and seen == win.keys(), "empty run or extra CSV windows")
@@ -179,16 +292,19 @@ def stats(rows):
     return values
 
 
-def compare(stems, span=None):
+def compare(stems, span=None, trial="mip"):
     opt60 = bool({"edition=60","edition=67"}.intersection(Path(str(stems[0]) + ".run.txt").read_text(encoding="utf-8-sig").splitlines()))
-    trial = "prepare" if opt60 else "retain"
-    runs = [read(s, mode) for s, mode in zip(stems, ("base", trial, trial, "base"), strict=True)]
+    require(trial in {"bundle", "mip"}, "invalid trial")
+    a, b = ("bundle_a", "bundle_b") if trial == "bundle" else ("base", "prepare" if opt60 else "retain")
+    runs = [read(s, mode) for s, mode in zip(stems, (a, b, b, a), strict=True)]
     require(all(("edition" in m) == opt60 for m, *_ in runs), "mixed editions")
     if opt60:
         keys = ("edition", "learnpso", "mirror59", "hints_sha256")
         if any(r[0]["edition"] == "67" for r in runs):
             require(all(r[0]["edition"] == "67" for r in runs), "mixed editions")
-            keys += ("drain61", "gaps62", "prepare63", "phases64", "pso65", "late66", "recheck67")
+            keys += ("freeze_id", "history_sha256", "controls_sha256", "data_sha256", "hot_keys", "_cache")
+            if trial == "mip":
+                keys += ("drain61", "gaps62", "prepare63", "phases64", "pso65", "late66", "recheck67")
         require(len({tuple(r[0][k] for k in keys) for r in runs}) == 1, "different switches or warmup lists")
     require(len({m["run"] for m, *_ in runs}) == len({r[3] for r in runs}) == 4, "duplicate run or samples")
     require(len({tuple(r[0][k] for k in SHARED) for r in runs}) == 1, "different builds/settings")
@@ -218,10 +334,12 @@ def main():
     ap = argparse.ArgumentParser(description=__doc__)
     ap.add_argument("stems", nargs=4, metavar="STEM")
     ap.add_argument("--range", nargs=2, type=float, metavar=("START", "END"))
+    ap.add_argument("--trial", choices=("mip", "bundle"), default="mip",
+                    help="Opt67 frozen Play: A uses -NoPrepare (mip) or -Opt60Baseline (bundle)")
     ap.add_argument("--out", type=Path, help="new CSV file (default stdout)")
     args = ap.parse_args()
     try:
-        result = compare(args.stems, args.range)
+        result = compare(args.stems, args.range, args.trial)
         stream = args.out.open("x", encoding="utf-8-sig", newline="") if args.out else sys.stdout
         try:
             writer = csv.writer(stream, lineterminator="\n")

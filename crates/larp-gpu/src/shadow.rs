@@ -1549,6 +1549,10 @@ pub(crate) fn uploaded_copies() -> [u64; 2] {
     std::array::from_fn(|i| UPLOADED_LIVE[i].load(Ordering::Relaxed))
 }
 
+#[cfg(test)]
+#[path = "opt67/content.rs"]
+mod content67;
+
 impl Drop for Shadow {
     fn drop(&mut self) {
         // Never counted (`Shadow::pieces`).

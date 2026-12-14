@@ -115,6 +115,16 @@ pub(crate) fn report(report: u64) -> [u16; 3] {
 /// Called once from normal title teardown. Never include the incomplete
 /// interval in a window comparison. Opt57 has its own context drain.
 pub fn flush_opt56() {
+    crate::pipeline::finish65();
+    // Same evidence for Play and its all-off baseline, including the partial
+    // final interval. The counters denote conflicts, not proven pixel errors.
+    if std::env::var("LARP_OPT67_SIZES").as_deref() == Ok("1") {
+        tracing::info!(
+            "Opt67 reads stale={} overlap={}",
+            crate::regions::STALE[0].load(Relaxed),
+            crate::regions::WINDOW_READS_TAKEN.load(Relaxed)
+        );
+    }
     if diagnose() {
         let report = LAST_REPORT.load(Relaxed) + 1;
         tracing::info!("Opt56 partial report={report} shutdown=1");

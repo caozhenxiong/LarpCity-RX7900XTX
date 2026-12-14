@@ -92,6 +92,13 @@ mod suspend_tests {
     use super::*;
 
     #[test]
+    fn a_deadline_during_optional_cleanup_is_not_a_callback_timeout() {
+        assert_eq!(ending_reason(true, false), "did not finish suspending in time");
+        assert_eq!(ending_reason(true, true), "suspended, deadline during finalization");
+        assert_eq!(ending_reason(false, true), "suspended");
+    }
+
+    #[test]
     fn constrain_precedes_quiesce_and_can_cancel_a_later_callback() {
         struct State { suspend: Notifications, cancel: usize, calls: Mutex<Vec<u8>> }
         extern "system" fn prepare(flag: u8, ctx: *mut c_void) {
@@ -368,6 +375,15 @@ extern "system" fn window_proc(
 }
 
 static ENDING: AtomicBool = AtomicBool::new(false);
+static CALLBACKS_DONE: AtomicBool = AtomicBool::new(false);
+
+fn ending_reason(deadline: bool, callbacks_done: bool) -> &'static str {
+    match (deadline, callbacks_done) {
+        (true, false) => "did not finish suspending in time",
+        (true, true) => "suspended, deadline during finalization",
+        _ => "suspended",
+    }
+}
 
 /// Whether final shutdown has started, including the title's suspend callbacks.
 pub fn title_ending() -> bool {
@@ -385,11 +401,12 @@ pub(crate) fn end_title(why: &'static str, then: Box<dyn FnOnce() + Send>) {
     // Whoever comes first (the routines or the deadline) runs `then`; the
     // other waits for it, so the process never ends halfway through.
     let then = std::sync::Arc::new(Mutex::new(Some(then)));
-    let finish = move |how: &str| {
+    let finish = move |deadline: bool| {
         let mut then = then.lock().unwrap_or_else(|e| e.into_inner());
-        tracing::info!("title: ending ({how})");
         if let Some(then) = then.take() {
-            larp_gpu::finish_opt61();
+            let callbacks_done = CALLBACKS_DONE.load(Ordering::Acquire);
+            tracing::info!("title: ending ({})", ending_reason(deadline, callbacks_done));
+            larp_gpu::finish_opt61(deadline, callbacks_done);
             larp_gpu::flush_opt57();
             larp_gpu::flush_opt56();
             then();
@@ -397,20 +414,24 @@ pub(crate) fn end_title(why: &'static str, then: Box<dyn FnOnce() + Send>) {
         end();
     };
     let late = finish.clone();
+    // Used only to skip optional work near the watchdog. Do not shorten
+    // the title's original time allowance or launch a second exit timer.
+    let since = std::time::Instant::now();
     // Not on the calling thread: titles hand the suspend to their window
     // thread and wait for it inside the routine.
     std::thread::spawn(move || {
         larp_tracy::thread_name("larp: title suspend routines");
         super::placement::title_thread();
         constrain_then_suspend(&CONSTRAINED, &ROUTINES);
+        CALLBACKS_DONE.store(true, Ordering::Release);
         // Keep driver release work away from the deadline thread and
         // outside the winner's lock. Never delay the save callbacks.
-        larp_gpu::drain_opt61();
-        finish("suspended");
+        larp_gpu::drain_opt61(SUSPEND_DEADLINE.saturating_sub(since.elapsed()));
+        finish(false);
     });
     std::thread::spawn(move || {
         std::thread::sleep(SUSPEND_DEADLINE);
-        late("did not finish suspending in time");
+        late(true);
     });
 }
 

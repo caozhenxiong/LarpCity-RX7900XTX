@@ -33,7 +33,10 @@ impl Context {
         self.epoch += 1;
         self.render = render;
         self.output = output;
-        self.hazards.retain(|h| !h.done);
+        // A pending address may already refer to a different allocation.
+        // Retire obsolete notifications, never resources or their references.
+        self.dropped += self.hazards.iter().filter(|h| !h.done).count() as u64;
+        self.hazards.clear();
         if switching {
             self.changed = Some(frame);
         }
@@ -54,11 +57,13 @@ impl Context {
         {
             return false;
         }
-        if self
+        if let Some(h) = self
             .hazards
-            .iter()
-            .any(|h| h.epoch == self.epoch && h.start == start && h.end == end)
+            .iter_mut()
+            .find(|h| h.epoch == self.epoch && h.start == start && h.end == end)
         {
+            // Collapse repeats without authorizing an earlier sweep.
+            h.after = h.after.max(after);
             return false;
         }
         if self.hazards.len() >= CAP {
@@ -229,7 +234,8 @@ mod tests {
         assert!(c.note(42, 2, 601, 10));
         assert!(!c.note(42, 2, 602, 11));
         assert!(c.ready(9).is_none());
-        assert_eq!(c.ready(10).unwrap().epoch, 3);
+        assert!(c.ready(10).is_none());
+        assert_eq!(c.ready(11).unwrap().epoch, 3);
         assert!(!c.note(42, 2, 604, 14));
         assert!(c.ready(14).is_none());
     }
@@ -242,7 +248,8 @@ mod tests {
         assert!(c.note(1, 1, 15, 5));
         c.opened([2, 2], [2, 2], 16);
         assert!(c.note(1, 1, 17, 6));
-        assert_eq!(c.ready(5).unwrap().epoch, 1);
+        assert!(c.ready(5).is_none());
+        assert_eq!(c.ready(6).unwrap().epoch, 2);
         for i in 2..200 {
             c.note(i, 1, 18, 7);
         }

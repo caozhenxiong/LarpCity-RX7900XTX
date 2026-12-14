@@ -1326,6 +1326,12 @@ pub(crate) fn host_ram_ok() -> bool {
     host_ram_ok_for(available_physical_ram(), host_ram_floor_mb())
 }
 
+/// Opt63 may decline *speculative* work when the RAM probe fails. Preserve
+/// the configured floor, and leave the general host-copy policy unchanged.
+pub(crate) fn host_ram_admission63() -> Option<bool> {
+    available_physical_ram().map(|avail| host_ram_ok_for(Some(avail), host_ram_floor_mb()))
+}
+
 #[cfg(test)]
 mod host_ram_floor_tests {
     use super::*;

@@ -963,6 +963,10 @@ mod created;
 pub(crate) mod host;
 mod known;
 mod make;
+
+pub(crate) fn finish65() {
+    make::opt65::finish();
+}
 pub(crate) use make::prefetch::report as prefetch_report;
 mod manifest;
 pub(crate) mod samplers;

@@ -34,7 +34,7 @@ if ($Opt60) {
         Copy-Item -LiteralPath (Join-Path $base "opt60\$file") -Destination $checks.FullName -Force
     }
     if ($Opt67) {
-        foreach ($file in 'report67.py','gpu67.py','lifetime67.py') {
+        foreach ($file in 'report67.py','gpu67.py','lifetime67.py','Trial-Opt67.ps1') {
             Copy-Item -LiteralPath (Join-Path $editionDir $file) -Destination $checks.FullName -Force
         }
         $old60 = Join-Path $dest.Parent.FullName 'LarpCity-RX7900XTX-Opt60'

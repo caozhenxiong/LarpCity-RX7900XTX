@@ -82,6 +82,63 @@ try {
     & $update -HomeDir $sandbox
     Assert-Opt60Hints @(30..7 | ForEach-Object { 'exact ' + $_.ToString('x32') }) 'top 24'
 
+    # The restricted legacy wait can be missing for a new key, or carry
+    # shader metadata for a shorter wait than the full-resolution record.
+    $file67 = Join-Path $logs 'play-Opt67.log'
+    $ev = 'Opt65 pso event=wait key=' + (3).ToString('x32') + ' kind=0 frame=5 ready=1 elapsed_us=900000 low=0'
+    $mesh = $ev.Replace((3).ToString('x32'),(2).ToString('x32')).Replace('900000','930001')
+    $bad = $ev.Replace((3).ToString('x32'),(4).ToString('x32'))
+    # The old logger stops emitting every key after wait 16. Only
+    # Opt65 knows the exact key for the 17th long wait (900 ms).
+    $prefix = @(foreach ($i in 1..16) { $pairRecord.Replace('nth=1 ', "nth=$i ") })
+    [IO.File]::WriteAllLines($file67,[string[]]($prefix + @(
+        $ev, $mesh, $pairRecord, $bad.Replace('ready=1','ready=0'), $bad.Replace('900000','249999'),
+        $bad.Replace('event=wait','event=first'), $bad.Replace('key=','key=../'), $bad.Replace('kind=0','kind=5')
+    )))
+    & $update -HomeDir $sandbox -Opt67
+    Assert-Opt60Hints @($pair,$exact3,$exact1) 'Opt65 wait 17 and mesh metadata'
+    $env:LARP_OPT36_PSO = '0'
+    & $update -HomeDir $sandbox -Opt67
+    Assert-Opt60Hints @($pair) 'Opt65 exact unavailable'
+    $env:LARP_OPT36_PSO = '1'
+    & $update -HomeDir $sandbox -Opt67
+    $trial = Join-Path $PSScriptRoot '..\opt67\Trial-Opt67.ps1'
+    if (!(Test-Path -LiteralPath $trial)) { $trial = Join-Path $PSScriptRoot 'Trial-Opt67.ps1' }
+    . $trial
+    $null = [IO.Directory]::CreateDirectory((Join-Path $sandbox 'data\7952987A\saves'))
+    $null = [IO.Directory]::CreateDirectory((Join-Path $sandbox 'bin'))
+    foreach ($name in 'bin\larp-base.exe','data\7952987A\saves\test','data\7952987A\settings.ini',
+                      'cache\pipelines\created-pipelines.bin','cache\pipelines\created-shaders.bin',
+                      'cache\pipelines\quad-pipelines.txt','cache\pipelines\drawn-pipelines.txt') {
+        [IO.File]::WriteAllText((Join-Path $sandbox $name), 'test')
+    }
+    Set-Trial67Freeze $sandbox
+    $frozen = Read-Trial67Freeze $sandbox
+    [IO.File]::AppendAllText($file67, (New-Opt60Wait 5 5300))
+    $stamp = [IO.File]::GetLastWriteTimeUtc($outputPath)
+    foreach ($leg in 1..4) {
+        $match = Read-Trial67Freeze $sandbox
+        $dest = Join-Path $sandbox "copy-$leg"
+        $copyHash = Get-Trial67Digest @(Get-Trial67Data (Join-Path $sandbox 'data') $dest)
+        if ($copyHash -ne $match.data_sha256 -or $match.freeze_id -ne $frozen.freeze_id) { throw 'Snapshot drift.' }
+        [IO.File]::AppendAllText((Join-Path $dest '7952987A\saves\test'), 'played')
+    }
+    if ($stamp -ne [IO.File]::GetLastWriteTimeUtc($outputPath)) { throw 'Frozen hints rewritten.' }
+    $blocked = $false
+    try { & $update -HomeDir $sandbox -Opt67 } catch { $blocked = $true }
+    if (!$blocked) { throw 'Freeze did not block direct learning.' }
+    foreach ($path in $outputPath, (Join-Path $pipes 'drawn-pipelines.txt'), (Join-Path $sandbox 'data\7952987A\saves\test')) {
+        $bytes = [IO.File]::ReadAllBytes($path)
+        [IO.File]::AppendAllText($path, 'changed')
+        $blocked = $false
+        try { $null = Read-Trial67Freeze $sandbox } catch { $blocked = $true }
+        if (!$blocked) { throw 'Trial failed to stop on modified file.' }
+        [IO.File]::WriteAllBytes($path,$bytes)
+    }
+    Set-Trial67Freeze $sandbox -Thaw
+    & $update -HomeDir $sandbox -Opt67
+    if ([IO.File]::ReadAllLines($outputPath).Length -ne 4) { throw 'Thaw did not resume learning.' }
+
     if ($ReferenceDir) {
         foreach ($v in 16,19,25,30,55) {
             [IO.File]::Copy((Join-Path $ReferenceDir "checks\reference-Opt$v.log"), (Join-Path $checks "reference-Opt$v.log"), $true)

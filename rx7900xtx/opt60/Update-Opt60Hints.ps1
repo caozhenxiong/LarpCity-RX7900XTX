@@ -18,6 +18,9 @@ function Get-Opt60LocalDirectory([string]$Path) {
 
 $root = Get-Opt60LocalDirectory $HomeDir
 $checks = Get-Opt60LocalDirectory (Join-Path $root 'checks')
+if (Test-Path -LiteralPath (Join-Path $checks 'opt67-frozen.json')) {
+    throw 'Opt67 history is frozen. Verify through -FrozenTrial or unlock with -ThawHints.'
+}
 $versions = @(16,19,25,30,55)
 if (!$Baseline) { $versions += 56; if ($Opt67) { $versions += 60 } }
 $files = @(foreach ($version in $versions) {
@@ -43,21 +46,34 @@ if (!$Baseline) {
 # and waits shorter than 250 ms. A second waiting thread is not a second PSO.
 $record = '\bwaited for its pipeline in play ms=([0-9]{1,8}) (?:made_by_this_thread=(?:true|false) )?compute=false (?:lasting=(?:true|false) )?' +
           'shaders=\[(mesh|vertex) ([a-f0-9]{16})(?:, pixel ([a-f0-9]{16}))?\] (?:nth=[0-9]+ frame=[0-9]+ )?pso=([a-f0-9]{32}) quad=false(?: |$)'
+# The legacy message is rate limited. Opt65 records every long non-quad
+# graphics wait, including unhinted keys. No shader-family inference here.
+$wait65 = '\bOpt65 pso event=wait key=([a-f0-9]{32}) kind=[0-3] frame=[0-9]+ ready=1 elapsed_us=([0-9]{1,15}) low=[01]\s*$'
 $seen = @{}
 foreach ($source in $files) {
     foreach ($line in [IO.File]::ReadLines($source)) {
-        if (!$line.Contains('waited for its pipeline in play')) { continue }
+        if (!$line.Contains('waited for its pipeline in play') -and !($Opt67 -and $line.Contains('Opt65 pso'))) { continue }
         $text = $line -replace '\x1b\[[0-9;]*m', ''
-        if ($text -cnotmatch $record) { continue }
-        $wait, $stage, $shader, $pixel, $key = [int]$Matches[1], $Matches[2], $Matches[3], $Matches[4], $Matches[5]
-        if ($wait -lt 250 -or ($seen.ContainsKey($key) -and $seen[$key].Wait -ge $wait)) { continue }
-        if ($stage -eq 'mesh' -and $pixel) { $hint = "$key $shader $pixel" }
-        elseif ($env:LARP_OPT36_PSO -ne '0') { $hint = "exact $key" }
-        else { continue }
+        $hint = $null
+        if ($Opt67 -and $text -cmatch $wait65) {
+            $key, $wait = $Matches[1], [long]$Matches[2]
+        } elseif ($text -cmatch $record) {
+            $wait = [long]$Matches[1] * 1000
+            $stage, $shader, $pixel, $key = $Matches[2], $Matches[3], $Matches[4], $Matches[5]
+            if ($stage -eq 'mesh' -and $pixel) { $hint = "$key $shader $pixel" }
+        } else { continue }
+        if ($wait -lt 250000) { continue }
+        if ($seen.ContainsKey($key)) {
+            $prior = $seen[$key]
+            if (!$hint -or (!$prior.Hint.StartsWith('exact ') -and $prior.Wait -ge $wait)) { $hint = $prior.Hint }
+            $wait = [Math]::Max([long]$prior.Wait,[long]$wait)
+        }
+        if (!$hint) { $hint = "exact $key" }
         $seen[$key] = [pscustomobject]@{Wait=$wait; Hint=$hint}
     }
 }
-[string[]]$hints = @($seen.Values | Sort-Object -Property @{Expression='Wait';Descending=$true}, Hint |
+[string[]]$hints = @($seen.Values | Where-Object { $env:LARP_OPT36_PSO -ne '0' -or !$_.Hint.StartsWith('exact ') } |
+    Sort-Object -Property @{Expression='Wait';Descending=$true}, Hint |
     Select-Object -First 24 -ExpandProperty Hint)
 Write-Host "Priority graphics pipelines from previous stalls: $($hints.Count) (sources=$($files.Count), baseline=$Baseline)"
 if ($InspectOnly) { return }

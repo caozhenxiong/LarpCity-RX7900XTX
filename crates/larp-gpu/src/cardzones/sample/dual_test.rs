@@ -233,15 +233,24 @@ fn diagnostic_route(quality: bool) {
     });
     let mut observed = Vec::new();
     let last = if quality { 84 } else { 55 };
+    let mut epoch = 0;
     for report in 1..=last {
-        if quality {
-            match report {
-                1 | 13 => crate::cardzones::opt66_context([2560, 1440], [3840, 2160]),
-                9 => crate::cardzones::opt66_context([2224, 1248], [3840, 2160]),
-                _ => {}
-            }
+        // Synthetic CPU scope crossing one complete GPU sample. This
+        // window must retain GPU timings but have no CPU attribution.
+        let crossing = (quality && report == 37).then(|| {
+            crate::opt57::waiting(crate::opt57::Wait::Resource)
+        });
+        if quality && matches!(report, 1 | 9 | 13) {
+            epoch = crate::cardzones::opt66_context();
         }
         for _ in 0..125 {
+            if quality {
+                // Simulate the successful FSR recording callbacks. The
+                // timestamped work below runs on the two device queues.
+                let size = if (9..=12).contains(&report) { [2224, 1248] } else { [2560, 1440] };
+                super::opt66::recorded(epoch, size, [3840, 2160]);
+                super::opt66::present();
+            }
             super::present55(40_000);
         }
         if active() {
@@ -252,6 +261,13 @@ fn diagnostic_route(quality: bool) {
             let mut previous = 0;
             let mut queued = [0; 2];
             for visit in 0..visits {
+                // Exercise both timeline labels between real queue visits.
+                // These are synthetic scopes, not PSO performance timings.
+                if quality && visit == 2 && matches!(report, 24 | 25) {
+                    let _scope = crate::opt57::pipeline(report == 24, report,
+                        "123456789abcdef0123456789abcdef0");
+                    std::thread::sleep(Duration::from_millis(1));
+                }
                 let queue = [GRAPHICS, COMPUTE][visit % 2];
                 let list = host.new_list().unwrap();
                 crate::cardzones::title_records(Some(if quality {
@@ -284,6 +300,7 @@ fn diagnostic_route(quality: bool) {
             clock(125., [0.; 6]);
         }
         after_report(9700., 125., false);
+        drop(crossing);
         assert!(SUMS.iter().all(|s| s.lock().unwrap().is_none()));
     }
     if quality {

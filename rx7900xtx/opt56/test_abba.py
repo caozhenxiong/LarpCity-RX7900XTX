@@ -1,6 +1,7 @@
 """Run with python -B -m unittest test_abba.py in this directory."""
 
 import csv
+import hashlib
 import runpy
 import tempfile
 import unittest
@@ -121,6 +122,94 @@ class Scorer(unittest.TestCase):
         log.write_text(log.read_text().replace("prepare report=1 enabled=0", "prepare report=1 enabled=1"))
         with self.assertRaisesRegex(ValueError, "runtime mismatch"):
             compare(self.stems)
+
+    def frozen(self, bundle=True):
+        for i, base in enumerate(self.stems):
+            self.write(i)
+            b = int(i in (1, 2))
+            active, mip = (b, 1) if bundle else (1, b)
+            info, log, warm = (Path(str(base) + k) for k in (".run.txt", ".log", ".warm67.log"))
+            switches = dict(drain61=active, gaps62=0, prepare63=active, phases64=0,
+                            pso65=active, late66=0, recheck67=active)
+            hot = "Opt19 plan hot_keys=21 related_budget=24 live_budget=24"
+            ident = "Opt65 identity id=00abcd state=match entries=80" if active else ""
+            warm.write_text(f"Offline pipeline store: C:/test/blobs-windows-v1-{'a'*64}-{'1'*16}-plain\n"
+                            f"{hot}\n{ident}\nOffline warmup finished=86 loaded=32 already_cached=48 new=0 "
+                            "pending_writes=0 omitted=6 skipped_bad=0 guard_caught=0 failures=0 shader_hits=4 shader_misses=0\n")
+            meta = info.read_text().replace("profile=retain", "profile=base").replace("case=Retain", "case=Default")
+            info.write_text(meta + f"edition=67\nmip59={mip}\nmirror59=0\nsample60=0\nlearnpso=1\nhints_sha256={'d'*64}\n"
+                            f"frozen=1\nfrozen_verified=1\nfreeze_id={'a'*32}\nsizes67=1\nbaseline67={1-active}\n"
+                            f"history_sha256={'c'*64}\ncontrols_sha256={'f'*64}\ndata_sha256={'e'*64}\nhot_keys=21\n"
+                            f"warm_sha256={hashlib.sha256(warm.read_bytes()).hexdigest()}\n" +
+                            "".join(f"{k}={v}\n" for k, v in switches.items()))
+            data = log.read_text().replace("profile=Retain", "profile=Base").replace("retain=1", "retain=0")
+            flags = " ".join(f"LARP_OPT{k[-2:]}_{k[:-2].upper()}={v}" for k, v in switches.items())
+            data += (f"\nlaunch LARP_OPT67_SIZES=1 LARP_OPT67_FROZEN=1 {flags}\n{hot}\n{ident}\n"
+                     f"Opt59 prepare report=1 enabled={mip}\nOpt59 mirror report=1 enabled=0\n"
+                     "pipeline warm manifest: loaded, entries=80\n"
+                     "the title gets its input made=86 created_without_blob=0 shader_cache_misses=0 manifest_skipped=48\n")
+            n = 5 * [24, 26, 27, 25][i]
+            for r in range(1, 6):
+                data += (f"Opt67 sizes report={r} frames={n} epoch=2 render=2560x1440 output=3840x2160 "
+                         f"preset=quality target=1 success={n} failed=0 skipped=0 covered={n} missing=0 "
+                         f"duplicate=0 mixed=0 switched=0 transition=0 source=fsr_record presents={n}\n")
+            data += "Opt67 reads stale=0 overlap=0\n"
+            if active:
+                data += ("Opt61 lifecycle phase=finish drained=1 target_valid=1 callback_done=1 deadline=0 reason=target_met\n"
+                         f"Opt63 prepare report=1 enabled={mip}\nOpt67 resources report=1\n")
+            log.write_text(data)
+
+    def test_opt67_bundle_is_a_distinct_trial(self):
+        self.frozen()
+        self.assertTrue(compare(self.stems, trial="bundle"))
+        with self.assertRaises(ValueError):
+            compare(self.stems)
+        self.frozen(bundle=False)
+        self.assertTrue(compare(self.stems))
+        with self.assertRaises(ValueError):
+            compare(self.stems, trial="bundle")
+
+    def test_opt67_rejects_warm_drift_capture_bad_drain_and_unknown_sizes(self):
+        for ext, key, value in (
+                ("run.txt", "history_sha256=c", "history_sha256=d"),
+                ("run.txt", "data_sha256=e", "data_sha256=f"),
+                ("run.txt", "freeze_id=a", "freeze_id=b"),
+                ("run.txt", "frozen_verified=1", "frozen_verified=0"),
+                ("run.txt", "baseline67=0", "baseline67=1"),
+                ("log", "LARP_OPT65_PSO=1", "LARP_OPT65_PSO=0"),
+                ("log", "state=match", "state=stale"),
+                ("log", "shader_cache_misses=0", "shader_cache_misses=1"),
+                ("log", "target_met", "target_pending"),
+                ("log", "reads stale=0", "reads stale=1"),
+                ("log", "overlap=0", "overlap=1"),
+                ("log", "Opt67 reads", "missing reads"),
+                ("log", "switched=0", "switched=1"),
+                ("log", "success=130", "success=129"),
+                ("log", "preset=quality", "preset=balanced"),
+                ("log", "sizes report=3", "suppressed report=3"),
+                ("log", "report=3 frames=130 epoch=2", "report=3 frames=130 epoch=3"),
+                ("log", "target=1", "target=0"),
+                ("log", "sampling=0", "sampling=1"),
+                ("warm67.log", "new=0", "new=1")):
+            with self.subTest(key=key):
+                self.frozen()
+                path = Path(str(self.stems[1]) + "." + ext)
+                original = path.read_text()
+                self.assertIn(key, original)
+                path.write_text(original.replace(key, value))
+                with self.assertRaises(ValueError):
+                    compare(self.stems, trial="bundle")
+
+    def test_opt67_keeps_verified_pso_long_frame(self):
+        self.frozen()
+        for stem in self.stems:
+            log = Path(str(stem) + ".log")
+            log.write_text(log.read_text().replace("transition=false", "transition=true").replace("transition=0", "transition=1"))
+            q = Path(str(stem) + ".queues.csv")
+            q.write_text(q.read_text(encoding="utf-8-sig").replace("false", "true"))
+        values = {(g, k): vals for g, k, *vals in compare(self.stems, trial="bundle")}
+        self.assertEqual(values["route", "windows"][0], 5)
+        self.assertGreater(values["route", "ge100_per_min"][0], 4)
 
     def test_duplicate_or_sampled_run(self):
         self.write(2, sampling=1)

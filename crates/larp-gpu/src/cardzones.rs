@@ -164,6 +164,7 @@ static FRAMES: AtomicU64 = AtomicU64::new(0);
 /// At each frame presented.
 #[inline(always)]
 pub(crate) fn frame() {
+    sample::opt66::present();
     if times() {
         FRAMES.fetch_add(1, Ordering::Relaxed);
     }

@@ -178,7 +178,7 @@ impl Sampler {
         pairs: [u16; 3],
     ) {
         let pace = std::mem::take(&mut self.pace);
-        let mode = self.route.mode();
+        let mode = self.route.mode(report);
         let aligned = pace.us > 0 && f64::from(pace.frames) == frames && !transition
             && mode.as_ref().is_none_or(|m| m.target());
         let load = if aligned { draws.round_ties_even() } else { 0. };
@@ -210,6 +210,7 @@ impl Sampler {
                     tag(),
                     self.valid
                 );
+                crate::opt62::begin();
                 ACTIVE.store(true, Relaxed);
                 "begin"
             }

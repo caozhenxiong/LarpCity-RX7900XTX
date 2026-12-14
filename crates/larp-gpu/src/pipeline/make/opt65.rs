@@ -123,6 +123,22 @@ pub(super) fn report(report: u64, keys: &HashSet<String>) {
     );
 }
 
+// The final partial window may include long stalls. Never enter the shared
+// pipeline map at teardown. Keep residency from the last periodic report.
+pub(in crate::pipeline) fn finish() {
+    if enabled() {
+        tracing::info!(
+            "Opt65 totals first_ready={} first_late={} waits={} wait_us={} max_us={} mesh_reuse={}",
+            FIRST_READY.load(Relaxed),
+            FIRST_LATE.load(Relaxed),
+            WAITS.count.load(Relaxed),
+            WAITS.total.load(Relaxed),
+            WAITS.max.load(Relaxed),
+            MESH_REUSE.load(Relaxed),
+        );
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

@@ -111,6 +111,9 @@ pub(super) fn report(window: u8, frames: f64) -> bool {
         crate::opt62::aligned(window, g.2, qhz, &a, &b, dropped);
         let total = |r: &[(i64, i64)]| r.iter().map(|&(x, y)| y - x).sum::<i64>();
         times = [total(&a), total(&b), intersection(&a, &b)].map(|ns| ns as f64 / 1e6 / frames);
+    } else {
+        // Drain CPU rows even when calibration failed. Do not leak into the next window.
+        crate::opt62::aligned(window, 0, 0, &[], &[], dropped);
     }
     let tag = super::tag();
     tracing::info!(

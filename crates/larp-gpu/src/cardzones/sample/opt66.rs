@@ -1,6 +1,6 @@
-//! Opt66. Follow actual FSR context generations, not the launcher's
-//! requested profile. Spend at most four two-report bursts. Prediction
-//! arms a burst, but only the work *inside* a completed capture can count.
+//! Opt66 and Opt67. Keep context creation separate from successful FSR
+//! recordings. Finalize one observation per present, even in Play. This
+//! is evidence of recording only, not of GPU completion or a shown pixel.
 use super::Step;
 use std::sync::{Mutex, OnceLock};
 
@@ -13,31 +13,193 @@ fn enabled() -> bool {
         && super::opt60::enabled()
 }
 
-#[derive(Default, Clone, Copy)]
-struct Context {
+fn collecting() -> bool {
+    static SIZES: OnceLock<bool> = OnceLock::new();
+    *SIZES.get_or_init(|| std::env::var("LARP_OPT67_SIZES").as_deref() == Ok("1")) || enabled()
+}
+
+#[derive(Default, Clone, Copy, PartialEq, Eq)]
+struct Recorded {
     epoch: u64,
     render: [u32; 2],
     output: [u32; 2],
 }
 
-// Separate from run(): no lock ordering between presenter and FSR creation.
-static FSR: Mutex<Context> = Mutex::new(Context {
-    epoch: 0,
-    render: [0; 2],
-    output: [0; 2],
-});
+#[derive(Default)]
+struct Interval {
+    recorded: Option<Recorded>,
+    success: u64,
+    failed: u64,
+    skipped: u64,
+    mixed: bool,
+    switched: bool,
+}
 
-pub(crate) fn context(render: [u32; 2], output: [u32; 2]) {
-    if enabled() {
-        let mut guard = FSR.lock().unwrap_or_else(|e| e.into_inner());
-        *guard = Context {
-            epoch: guard.epoch.saturating_add(1),
-            render,
-            output,
-        };
+impl Interval {
+    fn observe(&mut self, size: Recorded) {
+        if self.recorded.is_some_and(|old| old != size) {
+            self.mixed = true;
+        }
+        self.recorded = Some(size);
     }
 }
 
+#[derive(Default)]
+struct Window {
+    data: Interval,
+    presents: u64,
+    covered: u64,
+    missing: u64,
+    duplicate: u64,
+}
+
+#[derive(Default)]
+struct Tracker {
+    epoch: u64,
+    last: Option<Recorded>,
+    pending: Interval,
+    window: Window,
+    snapshot: Option<(u64, Mode)>,
+}
+
+impl Tracker {
+    fn create(&mut self) -> u64 {
+        self.epoch = self.epoch.saturating_add(1);
+        self.pending.switched = true;
+        self.epoch
+    }
+
+    fn record(&mut self, value: Recorded) {
+        let i = &mut self.pending;
+        // A still-referenced old context can record after a new one exists.
+        // Do not relabel old work with the newest context generation.
+        i.mixed |= value.epoch == 0
+            || value.epoch != self.epoch
+            || value.render.contains(&0)
+            || value.output.contains(&0);
+        i.switched |= self.last.is_some_and(|old| old != value);
+        self.last = Some(value);
+        i.success += 1;
+        i.observe(value);
+    }
+
+    fn present(&mut self) {
+        let i = std::mem::take(&mut self.pending);
+        let w = &mut self.window;
+        w.presents += 1;
+        w.data.success += i.success;
+        w.data.failed += i.failed;
+        w.data.skipped += i.skipped;
+        w.data.mixed |= i.mixed;
+        w.data.switched |= i.switched;
+        if let Some(size) = i.recorded {
+            w.data.observe(size);
+        }
+        // Two successful calls in one interval cannot mask an empty
+        // interval elsewhere in this report.
+        w.duplicate += i.success.saturating_sub(1);
+        w.missing += u64::from(i.success == 0);
+        w.covered += u64::from(i.success == 1 && i.failed == 0 && i.skipped == 0 && !i.mixed);
+    }
+
+    fn finish(&mut self, report: u64, frames: f64) -> (Window, Mode) {
+        // A call after the last counted present belongs to the next report.
+        // Never drain pending here, even on a transition or a partial report.
+        let w = std::mem::take(&mut self.window);
+        let size = w.data.recorded.unwrap_or_default();
+        let preset = if w.data.mixed {
+            "mixed"
+        } else if w.data.switched {
+            "switch"
+        } else if w.data.success == 0 {
+            "unknown"
+        } else if w.presents as f64 != frames || w.covered != w.presents {
+            "incomplete"
+        } else {
+            match (size.render, size.output) {
+                ([2560, 1440], [3840, 2160]) => "quality",
+                ([2224, 1248], [3840, 2160]) => "balanced",
+                _ => "other",
+            }
+        };
+        let mode = Mode {
+            epoch: size.epoch,
+            render: size.render,
+            output: size.output,
+            preset,
+        };
+        self.snapshot = Some((report, mode));
+        (w, mode)
+    }
+}
+
+fn tracker() -> std::sync::MutexGuard<'static, Tracker> {
+    static DATA: OnceLock<Mutex<Tracker>> = OnceLock::new();
+    DATA.get_or_init(Default::default)
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+}
+
+pub(crate) fn context() -> u64 {
+    if collecting() { tracker().create() } else { 0 }
+}
+
+pub(crate) fn recorded(epoch: u64, render: [u32; 2], output: [u32; 2]) {
+    if collecting() {
+        tracker().record(Recorded {
+            epoch,
+            render,
+            output,
+        });
+    }
+}
+
+pub(crate) fn missed(failed: bool) {
+    if collecting() {
+        let mut t = tracker();
+        if failed {
+            t.pending.failed += 1;
+        } else {
+            t.pending.skipped += 1;
+        }
+    }
+}
+
+pub(crate) fn present() {
+    if collecting() {
+        tracker().present();
+    }
+}
+
+pub(super) fn report(report: u64, frames: f64, transition: bool) {
+    if !collecting() {
+        return;
+    }
+    // "transition" means any >=500 ms present including PSO stalls. It
+    // disqualifies a detailed capture, not a measured quality-mode frame.
+    let (w, mode) = tracker().finish(report, frames);
+    let [rw, rh] = mode.render;
+    let [ow, oh] = mode.output;
+    tracing::info!(
+        "Opt67 sizes report={report} frames={frames:.0} epoch={} render={rw}x{rh} output={ow}x{oh} preset={} target={} \
+        success={} failed={} skipped={} covered={} missing={} duplicate={} mixed={} switched={} transition={} source=fsr_record presents={}",
+        mode.epoch,
+        mode.preset,
+        u8::from(mode.target()),
+        w.data.success,
+        w.data.failed,
+        w.data.skipped,
+        w.covered,
+        w.missing,
+        w.duplicate,
+        u8::from(w.data.mixed),
+        u8::from(w.data.switched),
+        u8::from(transition),
+        w.presents
+    );
+}
+
+#[derive(Clone, Copy)]
 pub(super) struct Mode {
     pub(super) epoch: u64,
     pub(super) render: [u32; 2],
@@ -53,7 +215,6 @@ impl Mode {
 
 #[derive(Default)]
 pub(super) struct Route {
-    epoch: u64,
     pub(super) late: [u8; 2],
     late_attempt: Option<usize>,
     early_attempt: Option<usize>,
@@ -61,27 +222,19 @@ pub(super) struct Route {
 }
 
 impl Route {
-    pub(super) fn mode(&mut self) -> Option<Mode> {
-        enabled().then(|| self.classify(*FSR.lock().unwrap_or_else(|e| e.into_inner())))
-    }
-
-    fn classify(&mut self, ctx: Context) -> Mode {
-        // Two reconfigurations in a single report may leave sizes identical.
-        // Conservatively drop even the first report in a new context.
-        let preset = match (ctx.epoch, ctx.render, ctx.output) {
-            (0, _, _) => "unknown",
-            (epoch, _, _) if self.epoch != epoch => "switch",
-            (_, [2560, 1440], [3840, 2160]) => "quality",
-            (_, [2224, 1248], [3840, 2160]) => "balanced",
-            _ => "other",
-        };
-        self.epoch = ctx.epoch;
-        Mode {
-            epoch: ctx.epoch,
-            render: ctx.render,
-            output: ctx.output,
-            preset,
-        }
+    pub(super) fn mode(&self, report: u64) -> Option<Mode> {
+        enabled().then(|| {
+            tracker()
+                .snapshot
+                .filter(|(id, _)| *id == report)
+                .map(|(_, mode)| mode)
+                .unwrap_or(Mode {
+                    epoch: 0,
+                    render: [0; 2],
+                    output: [0; 2],
+                    preset: "unknown",
+                })
+        })
     }
 
     pub(super) fn plan(
@@ -155,34 +308,90 @@ impl Route {
 mod tests {
     use super::*;
 
+    const Q: Recorded = Recorded {
+        epoch: 1,
+        render: [2560, 1440],
+        output: [3840, 2160],
+    };
+    const B: Recorded = Recorded {
+        render: [2224, 1248],
+        ..Q
+    };
+
+    fn stable() -> Tracker {
+        let mut t = Tracker::default();
+        assert_eq!(t.create(), 1);
+        t.record(Q);
+        t.present();
+        assert_eq!(t.finish(1, 1.).1.preset, "switch");
+        t
+    }
+
     #[test]
-    fn opt66_rejects_unknown_mixed_and_recreated_contexts() {
-        let mut r = Route::default();
-        assert_eq!(r.classify(Context::default()).preset, "unknown");
-        let q = Context {
-            epoch: 1,
-            render: [2560, 1440],
-            output: [3840, 2160],
+    fn opt66_successful_recordings_not_maxima_select_actual_mode() {
+        let mut t = stable();
+        t.record(Q);
+        t.present();
+        t.record(B); // next frame recording before the preceding report closes
+        assert!(t.finish(2, 1.).1.target());
+        t.present();
+        assert_eq!(t.finish(3, 1.).1.preset, "switch");
+        t.record(B);
+        t.present();
+        assert_eq!(t.finish(4, 1.).1.preset, "balanced");
+        t.record(Q);
+        t.present();
+        t.record(B);
+        t.present();
+        assert_eq!(t.finish(5, 2.).1.preset, "mixed");
+    }
+
+    #[test]
+    fn opt66_missed_and_duplicate_frames_cannot_cancel_out() {
+        let mut t = stable();
+        t.present();
+        t.record(Q);
+        t.record(Q);
+        t.present();
+        let (w, mode) = t.finish(2, 2.);
+        assert_eq!(
+            (w.data.success, w.missing, w.duplicate, w.covered),
+            (2, 1, 1, 0)
+        );
+        assert!(!mode.target());
+        t.present();
+        assert_eq!(t.finish(3, 1.).1.preset, "unknown");
+        t.record(Q);
+        t.pending.failed = 1;
+        t.present();
+        t.pending.skipped = 1;
+        t.present();
+        let (w, mode) = t.finish(4, 2.);
+        assert_eq!((w.data.failed, w.data.skipped, w.covered), (1, 1, 0));
+        assert!(!mode.target());
+    }
+
+    #[test]
+    fn opt66_stale_generation_and_report_mismatch_fail_closed() {
+        let mut t = stable();
+        let new = Recorded {
+            epoch: t.create(),
+            ..Q
         };
-        assert_eq!(r.classify(q).preset, "switch");
-        assert!(r.classify(q).target());
-        let back = Context { epoch: 3, ..q };
-        assert!(!r.classify(back).target());
-        assert!(r.classify(back).target());
-        let b = Context {
-            epoch: 4,
-            render: [2224, 1248],
-            ..q
-        };
-        assert!(!r.classify(b).target());
-        assert_eq!(r.classify(b).preset, "balanced");
-        let smaller = Context {
-            epoch: 5,
-            output: [2560, 1440],
-            ..q
-        };
-        assert!(!r.classify(smaller).target());
-        assert_eq!(r.classify(smaller).preset, "other");
+        t.record(new);
+        t.present();
+        assert_eq!(t.finish(2, 1.).1.preset, "switch");
+        t.record(Q);
+        t.present();
+        assert_eq!(t.finish(3, 1.).1.preset, "mixed");
+        for frames in [1., 2.] {
+            t.record(new);
+            t.present();
+            assert!(!t.finish(4, frames).1.target());
+        }
+        t.record(new);
+        t.present();
+        assert!(t.finish(5, 1.).1.target());
     }
 
     #[test]

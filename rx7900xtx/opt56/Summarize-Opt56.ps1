@@ -90,6 +90,20 @@ if (!$policy -or $policy.enabled -ne $meta.opt55 -or $policy.supported -ne 'true
 if ($meta.edition -eq '67' -and (Select-String -LiteralPath "$Stem.log" -Pattern '0x8007000E|did not finish suspending|Opt61 lifecycle phase=timeout|\sERROR\s' -Quiet)) {
     Write-Warning 'Session errors or incomplete shutdown. See Opt67 report. No benchmark score.'; return
 }
+if ($meta.edition -eq '67') {
+    $conflicts = @(Select-String -LiteralPath "$Stem.log" -Pattern '\bOpt67 reads ')
+    if ($conflicts.Count -ne 1 -or $conflicts[0].Line -notmatch '\bOpt67 reads stale=0 overlap=0\b') {
+        Write-Warning 'Missing final read counters or conflicting ownership. Diagnostic results only.'; return
+    }
+    if ($meta.drain61 -eq '1') {
+        $finish = @(Select-String -LiteralPath "$Stem.log" -Pattern '\bOpt61 lifecycle phase=finish\b')
+        if ($finish.Count -ne 1 -or $finish[0].Line -notmatch '\bdrained=1\b' -or
+            $finish[0].Line -notmatch '\btarget_valid=1\b' -or $finish[0].Line -notmatch '\bcallback_done=1\b' -or
+            $finish[0].Line -notmatch '\bdeadline=0\b' -or $finish[0].Line -notmatch '\breason=target_met\b') {
+            Write-Warning 'Opt61 incomplete or unknown. Diagnostic results only.'; return
+        }
+    }
+}
 if ($meta.edition -in '60','67') {
     foreach ($key in @('prepare','mirror')) {
         $requested = if ($key -eq 'prepare') { $meta.mip59 } else { $meta.mirror59 }

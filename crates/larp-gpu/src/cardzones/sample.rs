@@ -251,6 +251,9 @@ pub(crate) fn present55(us: u32) {
             state.trigger.valid,
             state.trigger.bursts
         );
+        if paged() && opt07() {
+            crate::opt62::begin();
+        }
         ACTIVE.store(true, Ordering::Relaxed);
     }
 }
@@ -335,6 +338,7 @@ impl Run {
         };
         if opt07() {
             let (report, requests, pairs) = observe::report(draws, frames, transition);
+            opt66::report(report, frames, transition);
             if opt60::enabled() {
                 self.sampler60.report(report, draws, frames, transition, requests, pairs);
                 return;
@@ -374,6 +378,9 @@ impl Run {
                     self.streak,
                     if paged() { MAX_REPORTS } else { SAMPLE }
                 );
+                if paged() && opt07() {
+                    crate::opt62::begin();
+                }
                 ACTIVE.store(true, Ordering::Relaxed);
                 return;
             }

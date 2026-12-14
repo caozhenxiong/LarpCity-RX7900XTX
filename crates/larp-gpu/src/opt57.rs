@@ -23,9 +23,11 @@ pub(crate) enum Wait {
     Worker,
     Resource,
     Relay,
+    PipelineWait,
+    PipelineMake,
 }
 
-const N: usize = 6;
+const N: usize = 8;
 type Durations = [u64; N];
 
 // Credit each microsecond once. If waits are nested, the first active class
@@ -133,7 +135,16 @@ impl Row {
             Kind::Own => "own",
         };
         let m = &self.marks;
-        let [most, fence, frame, worker, resource, relay] = self.gap_waits;
+        let [
+            most,
+            fence,
+            frame,
+            worker,
+            resource,
+            relay,
+            pso_wait,
+            pso_make,
+        ] = self.gap_waits;
         let [
             body_most,
             body_fence,
@@ -141,6 +152,8 @@ impl Row {
             body_worker,
             body_resource,
             body_relay,
+            body_pso_wait,
+            body_pso_make,
         ] = self.body_waits;
         let gap_us = gap(self.enter, self.prev_thread);
         let known: u64 = self.gap_waits.iter().sum();
@@ -150,10 +163,10 @@ impl Row {
              outer_enter_us={} submit_enter_us={} sweep_end_us={} guard_end_us={} lock_begin_us={} locked_us={} \
              ready_us={} sent_us={} join_begin_us={} join_end_us={} released_us={} outer_return_us={} \
              prev_thread_id={} prev_return_us={} thread_gap_us={gap_us} known_us={known} unknown_us={unknown} \
-             gap_most_us={most} gap_fence_us={fence} gap_frame_us={frame} gap_worker_us={worker} gap_resource_us={resource} gap_relay_us={relay} \
+             gap_most_us={most} gap_fence_us={fence} gap_frame_us={frame} gap_worker_us={worker} gap_resource_us={resource} gap_relay_us={relay} gap_pso_wait_us={pso_wait} gap_pso_make_us={pso_make} \
              prev_queue_seq={} prev_queue_enter_us={} queue_gap_us={} prev_sent_id={} prev_sent_us={} send_gap_us={} \
              body_most_us={body_most} body_fence_us={body_fence} body_frame_us={body_frame} body_worker_us={body_worker} \
-             body_resource_us={body_resource} body_relay_us={body_relay} hold_us={} lock_wait_us={} post_release_us={} texture_applicable={}",
+             body_resource_us={body_resource} body_relay_us={body_relay} body_pso_wait_us={body_pso_wait} body_pso_make_us={body_pso_make} hold_us={} lock_wait_us={} post_release_us={} texture_applicable={}",
             self.seq,
             m.id,
             self.thread,
@@ -201,33 +214,75 @@ thread_local! {
 }
 
 #[must_use]
-pub(crate) struct Waiting(Option<Wait>, u64);
+pub(crate) struct Waiting {
+    reason: Option<Wait>,
+    start: u64,
+    pipeline: Option<(u64, u128)>,
+    _tracked: Option<crate::opt62::Open>,
+}
+pub(crate) fn pipeline(making: bool, frame: u64, key: &str) -> Option<Waiting> {
+    if !crate::opt62::enabled() {
+        return None;
+    }
+    let mut scope = waiting(if making {
+        Wait::PipelineMake
+    } else {
+        Wait::PipelineWait
+    });
+    if key.len() == 32
+        && let Ok(hash) = u128::from_str_radix(key, 16)
+    {
+        scope.pipeline = Some((frame, hash));
+    }
+    Some(scope)
+}
 #[inline]
 pub(crate) fn waiting(reason: Wait) -> Waiting {
     if !crate::opt56::diagnose() {
-        return Waiting(None, 0);
+        return Waiting {
+            reason: None,
+            start: 0,
+            pipeline: None,
+            _tracked: None,
+        };
     }
+    let tracked = crate::opt62::open();
     let start = now_us();
     STATE.with_borrow_mut(|s| s.clock.switch(reason, true, start));
-    Waiting(Some(reason), start)
+    Waiting {
+        reason: Some(reason),
+        start,
+        pipeline: None,
+        _tracked: tracked,
+    }
 }
 impl Drop for Waiting {
     fn drop(&mut self) {
-        if let Some(reason) = self.0 {
+        if let Some(reason) = self.reason {
             let end = now_us();
             STATE.with_borrow_mut(|s| s.clock.switch(reason, false, end));
-            crate::opt62::wait(self.1, end);
+            if matches!(reason, Wait::PipelineMake | Wait::PipelineWait) {
+                crate::opt62::pipeline(
+                    self.start,
+                    end,
+                    matches!(reason, Wait::PipelineMake),
+                    self.pipeline,
+                );
+            } else {
+                crate::opt62::wait(self.start, end);
+            }
         }
     }
 }
 
 #[must_use]
-pub(crate) struct Outer(bool);
+pub(crate) struct Outer(bool, Option<crate::opt62::Open>);
 #[inline]
 pub(crate) fn outer(kind: Kind, queue: usize) -> Outer {
     if !crate::opt56::diagnose() {
-        return Outer(false);
+        return Outer(false, None);
     }
+    let tracked = crate::opt62::open();
     STATE.with_borrow_mut(|s| {
         s.depth += 1;
         if s.depth != 1 {
@@ -261,7 +316,7 @@ pub(crate) fn outer(kind: Kind, queue: usize) -> Outer {
             ..Row::default()
         };
     });
-    Outer(true)
+    Outer(true, tracked)
 }
 impl Drop for Outer {
     fn drop(&mut self) {
@@ -277,12 +332,26 @@ impl Drop for Outer {
             let nested = std::mem::take(&mut s.nested);
             row.returned = now_us();
             row.body_waits = s.clock.boundary(row.returned);
-            if nested == 0 && row.complete() {
-                crate::opt62::call(row.thread, row.queue, row.marks, row.prev_thread.at, row.prev_enter.at,
-                    row.enter, row.returned, row.gap_waits.iter().sum());
+            let complete = nested == 0 && row.complete();
+            if complete {
+                crate::opt62::call(
+                    row.thread,
+                    row.queue,
+                    row.marks,
+                    row.prev_thread.at,
+                    row.prev_enter.at,
+                    row.enter,
+                    row.returned,
+                    row.gap_waits.iter().sum(),
+                );
+            } else if self.1.is_some() {
+                crate::opt62::incomplete();
             }
+            // The interval is published or explicitly lost. Contention
+            // for the independent Opt57 history must not keep it open.
+            drop(self.1.take());
             let mut w = capture().lock().unwrap_or_else(|e| e.into_inner());
-            if nested != 0 || !row.complete() {
+            if !complete {
                 w.top.nested += nested;
                 w.top.incomplete += 1;
                 s.prev = Stamp::default();
@@ -601,10 +670,22 @@ mod tests {
         let mut clock = Clock::default();
         clock.switch(Wait::Resource, true, 20);
         clock.switch(Wait::Fence, true, 40);
-        assert_eq!(clock.boundary(50), [0, 10, 0, 0, 20, 0]);
+        assert_eq!(clock.boundary(50), [0, 10, 0, 0, 20, 0, 0, 0]);
         clock.switch(Wait::Resource, false, 60);
         clock.switch(Wait::Fence, false, 80);
-        assert_eq!(clock.boundary(90), [0, 30, 0, 0, 0, 0]);
+        assert_eq!(clock.boundary(90), [0, 30, 0, 0, 0, 0, 0, 0]);
+    }
+    #[test]
+    fn opt62_pipeline_make_is_work_and_pipeline_wait_is_blocking() {
+        let mut t = Clock::default();
+        t.switch(Wait::PipelineMake, true, 5);
+        t.switch(Wait::Fence, true, 8);
+        t.switch(Wait::Fence, false, 12);
+        t.switch(Wait::PipelineMake, false, 16);
+        t.switch(Wait::PipelineWait, true, 20);
+        assert_eq!(t.boundary(22), [0, 4, 0, 0, 0, 0, 2, 7]);
+        t.switch(Wait::PipelineWait, false, 27);
+        assert_eq!(t.boundary(28), [0, 0, 0, 0, 0, 0, 5, 0]);
     }
     #[test]
     fn opt57_independent_top_sets_retain_long_holds_and_queue_gaps() {

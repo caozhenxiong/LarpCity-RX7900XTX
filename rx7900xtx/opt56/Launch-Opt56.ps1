@@ -2,7 +2,8 @@
 param(
     [switch]$CheckOnly, [switch]$Intro, [switch]$Diagnose, [switch]$Rgp,
     [switch]$Opt60Baseline, [switch]$WarmOnly, [switch]$NoReadback, [switch]$Retain,
-    [switch]$NoPrepare, [switch]$BaselineHints, [switch]$LegacySampling, [switch]$MirrorLookup
+    [switch]$NoPrepare, [switch]$BaselineHints, [switch]$LegacySampling, [switch]$MirrorLookup,
+    [switch]$FreezeHints, [switch]$ThawHints, [switch]$FrozenTrial
 )
 $ErrorActionPreference = 'Stop'
 if (![Environment]::Is64BitProcess) { throw 'Start in 64-bit Windows PowerShell.' }
@@ -27,6 +28,29 @@ $checks = Join-Path $here 'checks'
 $shaders = Join-Path $bin 'shader-replace'
 $edition67 = [IO.Path]::GetFileName($PSCommandPath) -eq 'Launch-Opt67.ps1'
 $edition60 = $edition67 -or [IO.Path]::GetFileName($PSCommandPath) -eq 'Launch-Opt60.ps1'
+if ($FreezeHints -or $ThawHints -or $FrozenTrial) {
+    if (!$edition67) { throw 'Frozen trials require Opt67.' }
+    if (($FreezeHints -or $ThawHints) -and $PSBoundParameters.Count -ne 1) {
+        throw 'Use -FreezeHints or -ThawHints alone. Neither launches the game.'
+    }
+    if ($Diagnose -or $Intro -or $Rgp -or $Retain -or $BaselineHints -or $LegacySampling -or
+        $MirrorLookup -or ($Opt60Baseline -and $NoPrepare)) { throw 'Choose a single unsampled trial.' }
+}
+if ($edition67) {
+    . (Join-Path $checks 'Trial-Opt67.ps1')
+    $marker67 = Join-Path $checks 'opt67-frozen.json'
+    if ($ThawHints) {
+        $unlock = [Threading.Mutex]::new($false, 'Local\LarpCity-RX7900XTX-Opt67')
+        $owned = $false
+        try {
+            try { $owned = $unlock.WaitOne(0) } catch [Threading.AbandonedMutexException] { $owned = $true }
+            if (!$owned -or (Get-Process -Name larp,larp-base -ErrorAction SilentlyContinue)) { throw 'Close LarpCity first.' }
+            Set-Trial67Freeze $here -Thaw
+        } finally { if ($owned) { $unlock.ReleaseMutex() }; $unlock.Dispose() }
+        exit 0
+    }
+    if (!$FrozenTrial -and (Test-Path -LiteralPath $marker67)) { throw 'Use -FrozenTrial or end the frozen series with -ThawHints.' }
+}
 if ($Opt60Baseline -and !$edition67) {throw 'Opt60Baseline requires Opt67.'}
 if (!$edition60 -and ($NoPrepare -or $BaselineHints -or $LegacySampling -or $MirrorLookup)) { throw 'Opt60 switches require Opt60.' }
 $edition = if ($edition67) { 'Opt67' } elseif ($edition60) { 'Opt60' } else { 'Opt56' }
@@ -174,6 +198,8 @@ if ($edition60) {
 }
 $extras67 = @()
 if ($edition67) {
+    $env:LARP_OPT67_SIZES = '1'
+    $env:LARP_OPT67_FROZEN = [string][int]$FrozenTrial.IsPresent
     foreach ($key in $features67.Keys) {
         $flag = $switches[$key]
         if ($Opt60Baseline -or (!$Diagnose -and $key -in 'gaps62','phases64','late66') -or
@@ -185,6 +211,10 @@ if ($edition67) {
     Write-Host "Opt67 $($extras67 -join ' ')"
 }
 function Update-LarpPriorityList([switch]$InspectOnly) {
+    if ($FrozenTrial) {
+        $null = Read-Trial67Freeze $here
+        return
+    }
     if ($edition60) {
         & (Join-Path $checks 'Update-Opt60Hints.ps1') -HomeDir $here -Opt67:$edition67 -InspectOnly:$InspectOnly -Baseline:($switches.learnpso -eq '0')
     } else {
@@ -258,7 +288,7 @@ Write-Host "$edition profile=$profile56 / Opt59 retained reference trial=$Retain
 Write-Host "Opt55 requested mask=$nextMask / Opt47 mask=$mask / cache policy=$($switches.cache) ceiling=$capacity MiB / diagnostic=$env:LARP_OPT55_DIAG"
 Write-Host "$edition modules $($next -join ', ')"
 Write-Host 'Independent saves. FSR 4.1.2 and HDR settings are stored in data. No external frame generation launch.'
-if ($WarmOnly) {
+if ($WarmOnly -or $FreezeHints) {
     $warmLock = [Threading.Mutex]::new($false, "Local\LarpCity-RX7900XTX-$edition")
     $owned = $false
     try {
@@ -266,7 +296,14 @@ if ($WarmOnly) {
         if (!$owned -or (Get-Process -Name larp,larp-base -ErrorAction SilentlyContinue)) { throw 'Close the other LarpCity session first.' }
         Push-Location -LiteralPath $here
         try {
+            if ($FreezeHints -and ($switches.learnpso -ne '1' -or $env:LARP_OPT36_PSO -ne '1')) {
+                throw 'Enable learnpso and pso before learning the frozen list.'
+            }
             if ($edition60) { Update-LarpPriorityList }
+            if ($FreezeHints) {
+                Set-Trial67Freeze $here
+                exit 0
+            }
             # Only the offline command. Match the dimensions and profile used by Diagnose.
             & $exe warm-catalog $cache
             $warmExit = $LASTEXITCODE
@@ -362,7 +399,26 @@ try {
             "hints_sha256=$((Get-FileHash -LiteralPath (Join-Path $cache 'pipelines\opt17-hints.txt')).Hash)")
     }
     if ($edition67) {
-        $runFields = @($runFields | Where-Object { $_ -ne 'edition=60' }) + @('edition=67') + $extras67
+        $runFields = @($runFields | Where-Object { $_ -ne 'edition=60' }) + @(
+            'edition=67','sizes67=1',"frozen=$env:LARP_OPT67_FROZEN","baseline67=$([int]$Opt60Baseline.IsPresent)"
+        ) + $extras67
+        if ($FrozenTrial) {
+            $frozen = Read-Trial67Freeze $here
+            $copy = Join-Path $logs ('leg-' + $runId.Substring(0,12))
+            $copied = Get-Trial67Digest @(Get-Trial67Data $data $copy)
+            if ($copied -cne $frozen.data_sha256) { throw 'Trial save copy mismatch.' }
+            $env:LARP_DATA_DIR = $copy
+            Write-Host "Using independent save copy $copy. Preparing this trial profile offline."
+            $warmHash = Invoke-Trial67Warm $here (Join-Path $logs "$stem.warm67.log")
+            $checked = Read-Trial67Freeze $here
+            if ($checked.freeze_id -ne $frozen.freeze_id -or
+                (Get-Trial67Digest @(Get-Trial67Data $copy)) -cne $copied) {
+                throw 'Trial data or history changed during warmup.'
+            }
+            $runFields += @("freeze_id=$($frozen.freeze_id)","history_sha256=$($frozen.history_sha256)",
+                "controls_sha256=$($frozen.controls_sha256)","data_sha256=$copied","hot_keys=$($frozen.hot_keys)",
+                "warm_sha256=$warmHash")
+        }
     }
     $runFields | Set-Content -LiteralPath (Join-Path $logs "$stem.run.txt") -Encoding Ascii
     if ($Rgp) {
@@ -406,6 +462,11 @@ try {
         } finally { $outputLog.Dispose() }
     }
     $exitCode = $process.ExitCode
+    if ($FrozenTrial) {
+        $checked = Read-Trial67Freeze $here
+        if ($checked.freeze_id -ne $frozen.freeze_id) { throw 'Frozen series changed during play.' }
+        Add-Content -LiteralPath (Join-Path $logs "$stem.run.txt") -Value 'frozen_verified=1' -Encoding Ascii
+    }
     Add-Content -LiteralPath (Join-Path $logs "$stem.run.txt") -Value "exit_code=$exitCode" -Encoding Ascii
     Write-Host "Exit code: $exitCode"
     try { & (Join-Path $checks 'Summarize-Opt56.ps1') -Stem (Join-Path $logs $stem) }
