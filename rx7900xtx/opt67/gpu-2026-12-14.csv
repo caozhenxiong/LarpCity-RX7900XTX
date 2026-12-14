@@ -1,0 +1,9 @@
+report,window,preset,render,output,epoch,frames,heavy,band,capture,readback,credit,replay,pending,pair_status,ready_shaders,comparable
+15,1,quality,2560x1440,3840x2160,1,138,1,low,complete,1,1,0,0,paired,3,1
+16,2,quality,2560x1440,3840x2160,1,137,1,middle,complete,1,0,0,0,paired,3,1
+36,3,quality,2560x1440,3840x2160,1,122,1,high,complete,1,1,0,0,paired,3,1
+37,4,quality,2560x1440,3840x2160,1,144,0,middle,complete,1,0,0,0,paired,3,1
+42,5,quality,2560x1440,3840x2160,1,133,1,high,complete,1,1,0,0,paired,3,1
+43,6,quality,2560x1440,3840x2160,1,130,1,high,complete,1,1,0,0,paired,3,1
+60,7,quality,2560x1440,3840x2160,1,142,0,low,complete,1,0,0,0,paired,3,1
+61,8,quality,2560x1440,3840x2160,1,138,1,low,complete,1,1,0,0,paired,3,1
