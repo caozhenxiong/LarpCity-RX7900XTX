@@ -81,6 +81,9 @@ pub(crate) struct Host {
     /// has observed completed ([`Host::order`]); held while a wait is put on a queue, so
     /// that what any thread sends after it is behind it.
     waited: Mutex<[u64; 2]>,
+    /// Monotonic, successful queue-order proofs, optional on AMD.
+    coverage: Option<Box<opt22::Coverage>>,
+    deps: opt27::Policy,
     /// Per host queue, the other queue's fence value the title's waits put
     /// its work behind, the highest so far ([`Host::title_ordered`]).
     ordered: [std::sync::atomic::AtomicU64; 2],
@@ -641,10 +644,20 @@ impl Spans {
 mod copy_fence;
 mod copy_stream;
 mod dependencies;
+mod opt21;
+pub(crate) mod opt28;
+mod opt22;
+mod opt27;
+pub(crate) mod opt32;
+
+pub(crate) fn opt25_report(report: u64) {
+    opt21::report(report);
+    opt27::report(report);
+}
 mod sync_plan;
 mod texture_uses;
 
-use dependencies::{Flights, Scope as FlightScope, across};
+use dependencies::{Flights, Scope as FlightScope};
 use sync_plan::{furthest_wait, queue_wait, signal_group_boundaries};
 
 #[derive(Default)]
@@ -1136,6 +1149,7 @@ pub(crate) fn copy_line(frames: f64) {
     let c: [u64; 2 * COPY_CLASSES + 2] = std::array::from_fn(|i| COPY_COUNTS[i].swap(0, Ordering::Relaxed));
     let waits = COPY_WAITS.each_ref().map(|c| c.swap(0, Ordering::Relaxed));
     crate::record_stats::report(frames, &c[..2 * COPY_CLASSES]);
+    crate::opt40::copies(&c, waits);
     if c.iter().all(|&v| v == 0) && waits == [0, 0] {
         return;
     }
@@ -3391,13 +3405,15 @@ fn create() -> windows::core::Result<Host> {
         }
         say_card(adapter.as_ref());
         tracing::info!("host device: D3D12 device made");
-        Ok(Host {
+        let mut host = Host {
             device,
             queues: [queue, compute],
             fences: [fence, compute_fence],
             submitted: Mutex::new([0; 2]),
             signalled: [const { std::sync::atomic::AtomicU64::new(0) }; 2],
             waited: Mutex::new([0; 2]),
+            coverage: None,
+            deps: opt27::Policy::default(),
             ordered: [const { std::sync::atomic::AtomicU64::new(0) }; 2],
             sends_made: std::sync::atomic::AtomicBool::new(false),
             sends_at: std::sync::atomic::AtomicU64::new(0),
@@ -3414,7 +3430,15 @@ fn create() -> windows::core::Result<Host> {
             presenter: Mutex::new(None),
             pix_queue_events: [Mutex::default(), Mutex::default()],
             adapter,
-        })
+        };
+        if native && std::env::var("LARP_OPT22_DEPS").as_deref() == Ok("1") && host.is_amd() {
+            host.coverage = Some(Box::default());
+            tracing::info!("Opt22 AMD dependency proofs enabled");
+        }
+        if cfg!(windows) && native && !cfg!(feature = "diagnostics") && host.is_amd() {
+            host.deps = opt27::Policy::current();
+        }
+        Ok(host)
     }
 }
 
@@ -3614,6 +3638,10 @@ const HELD_LATELY: usize = 8;
 /// A host command list, recorded from allocators of the threads that open
 /// it (`crate::allocators`).
 pub(crate) struct HostList {
+    /// Observation only. No resource ownership or queue decisions.
+    opt32: opt32::Slot,
+    /// Optional native tail, held to the original flight fence.
+    opt28: opt28::Slot,
     pub(crate) list: ID3D12GraphicsCommandList,
     /// The same list as `ID3D12GraphicsCommandList7`, for its `Barrier`
     /// (`crate::barriers`): cast once when the list is made.
@@ -4560,6 +4588,7 @@ fn give_chunks(chunks: Vec<(Chunk, u64)>) {
 /// What the host keeps for copies in the card's own memory
 /// ([`crate::shadow::cards`]): three lists of ours and the compare.
 struct CardWork {
+    native: Option<opt21::Lane>,
     /// Before a submission's lists: what changed on the copies' CPU side
     /// goes to their card side. Those not in use: a plan takes one and
     /// gives it back when its submission has run (`Host::card_done`), so
@@ -4966,6 +4995,8 @@ struct CardRange {
 
 /// What a submission does for copies in the card's memory.
 struct CardPlan {
+    /// Owned by the flight until its original completion point.
+    native_sync: Option<Prelude>,
     ranges: Vec<CardRange>,
     /// The compare, run after the submission's lists.
     check: Option<ID3D12CommandList>,
@@ -5789,6 +5820,7 @@ impl FlightTouch {
 struct PreludeNotes {
     moves: Vec<usize>,
     read: Vec<usize>,
+    texture_done: u64,
 }
 
 /// A texture as a submission uses it ([`Touch`]).
@@ -5814,6 +5846,8 @@ struct TexUse {
 #[derive(Default)]
 struct Touch {
     textures: texture_uses::TextureUses,
+    /// Opt29 only. A graphics signal behind every texture use, or zero.
+    texture_done: u64,
     /// By host copy (its pointer): title address ranges, sorted and joined.
     reads: FastMap<usize, Vec<(usize, usize)>>,
     writes: FastMap<usize, Vec<(usize, usize)>>,
@@ -5840,7 +5874,7 @@ impl Touch {
     /// signalled last before its lists.
     fn of(runs: &[&HostList], card: Option<&CardPlan>, noted: &PreludeNotes, from: u64) -> Touch {
         use std::sync::Arc;
-        let mut t = Touch { from, ..Touch::default() };
+        let mut t = Touch { from, texture_done: noted.texture_done, ..Touch::default() };
         let add = |to: &mut FastMap<usize, Vec<(usize, usize)>>, shadow: usize, from: usize, end: usize| {
             to.entry(shadow).or_default().push((from, end));
         };
@@ -8140,6 +8174,8 @@ impl Host {
             Ok(HostList {
                 list,
                 list7,
+                opt28: opt28::Slot::default(),
+                opt32: opt32::Slot::default(),
                 deferred: Mutex::default(),
                 held_lately: Default::default(),
                 scratch: Mutex::default(),
@@ -8741,19 +8777,38 @@ impl Host {
 
     fn order_copy(&self, queue: usize, waited: &mut u64) {
         let value = self.signal_copies();
+        self.order_copy_to(queue, waited, value);
+    }
+
+    /// Only a successful COPY signal can supply this value.
+    fn order_copy_to(&self, queue: usize, waited: &mut u64, value: u64) {
         if value <= *waited {
             return;
         }
         *waited = value;
         COPY_WAITS[0].fetch_add(1, Ordering::Relaxed);
+        if let Some(proof) = &self.coverage
+            && proof.covers_copy(queue, value)
+        {
+            // COPY -> peer signal -> this queue's existing wait.
+            proof.ordered_copy(queue, value);
+            opt22::COPIES.fetch_add(1, Ordering::Relaxed);
+            return;
+        }
         // SAFETY: a plain query.
         if unsafe { self.copy_fence.GetCompletedValue() } >= value {
+            if let Some(proof) = &self.coverage {
+                proof.ordered_copy(queue, value);
+            }
             return;
         }
         // SAFETY: our queue and the copy queue's fence, at a value whose
         // signal is on the copy queue.
         if let Err(e) = unsafe { self.queues[queue].Wait(&self.copy_fence, value) } {
             fail(format_args!("a host queue could not be told to wait for the copy queue ({e})"));
+        }
+        if let Some(proof) = &self.coverage {
+            proof.ordered_copy(queue, value);
         }
         COPY_WAITS[1].fetch_add(1, Ordering::Relaxed);
         crate::cardzones::sample::observe::copy_wait(queue);
@@ -9260,6 +9315,7 @@ impl Host {
                 ..Default::default()
             })?;
             Ok(CardWork {
+                native: opt21::Lane::for_host(self),
                 sync: vec![list()?],
                 check: vec![list()?],
                 fetch: list()?,
@@ -9445,91 +9501,129 @@ impl Host {
             self.behind_copies(crate::queues::GRAPHICS);
         }
         let mut used: Vec<(bool, Prelude)> = Vec::new();
+        let mut native_sync = None;
         if !dirty.is_empty() {
-            let Some(sync) = work.sync.pop().or_else(|| self.own_pair()) else {
-                fail(format_args!("no host list to bring host copies in the card's memory up to date"));
+            // The known upload + hash list uses buffer copies, a legal
+            // COPY_DEST -> NON_PIXEL transition, and compute commands only.
+            // Never admit title lists, or even our mixed-state preludes.
+            let mut native = work.native.as_mut().and_then(|lane| {
+                let hashes = !whole.is_empty() || dirty.iter().any(|(shadow, ranges)| {
+                    !ranges.is_empty() && shadow.card_sides().is_some_and(|(_, before, _)| before.is_some())
+                });
+                hashes.then(|| lane.take(&self.device)).flatten()
+            });
+            let mut groups = 0u64;
+            let sync = loop {
+                let is_native = native.is_some();
+                let Some(sync) = native.take().or_else(|| work.sync.pop()).or_else(|| self.own_pair()) else {
+                    fail(format_args!("no host list to bring host copies in the card's memory up to date"));
+                };
+                let (allocator, list) = &sync;
+                // SAFETY: the list's last run finished (it ran ahead of a
+                // submission that was waited for, and came back after that);
+                // live buffers, and the ranges lie in them.
+                let recorded = unsafe {
+                    (|| -> windows::core::Result<()> {
+                        crate::submitzones::host(|| -> windows::core::Result<()> {
+                            allocator.Reset()?;
+                            list.Reset(allocator, None)
+                        })?;
+                        // The layer timestamp reader assumes a DIRECT clock.
+                        if !is_native {
+                            crate::cardzones::layer(list, true, "layer: card copies brought up to date");
+                        }
+                        let copies = |shadow: &crate::shadow::Shadow, staging: &ID3D12Resource, ranges: &[(usize, usize)]| {
+                            for &(a, b) in ranges {
+                                list.CopyBufferRegion(&shadow.buffer, a as u64, staging, a as u64, (b - a) as u64);
+                                crate::shadow::CARD_STATS[0].fetch_add((b - a) as u64, Ordering::Relaxed);
+                            }
+                            crate::shadow::CARD_STATS[1].fetch_add(ranges.len() as u64, Ordering::Relaxed);
+                        };
+                        // All copies first, then one barrier, then all passes.
+                        let mut barriers = Vec::new();
+                        for (shadow, ranges) in &dirty {
+                            let Some((staging, before, _)) = shadow.card_sides() else {
+                                continue;
+                            };
+                            copies(shadow, staging, ranges);
+                            if before.is_some() && !ranges.is_empty() {
+                                barriers.push(transition(
+                                    &shadow.buffer,
+                                    D3D12_RESOURCE_STATE_COPY_DEST,
+                                    D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE,
+                                ));
+                            }
+                        }
+                        if !barriers.is_empty() {
+                            list.ResourceBarrier(&barriers);
+                        }
+                        for (shadow, ranges) in &dirty {
+                            let Some((_, before, size)) = shadow.card_sides() else {
+                                continue;
+                            };
+                            let Some(before) = before else {
+                                continue;
+                            };
+                            // No twin (it cost the card the copy's size again,
+                            // 399 MB in one run): `before` holds a 128-bit hash
+                            // of each 64 KiB piece. The pieces just sent up are
+                            // hashed again, all of them the first time; the
+                            // compare after the lists hashes the declared
+                            // pieces and flags those whose hash is another.
+                            list.SetComputeRootSignature(&work.root);
+                            list.SetPipelineState(&work.pso);
+                            list.SetComputeRootShaderResourceView(1, shadow.buffer.GetGPUVirtualAddress());
+                            list.SetComputeRootUnorderedAccessView(2, before.GetGPUVirtualAddress());
+                            list.SetComputeRootUnorderedAccessView(3, work.differs.0.GetGPUVirtualAddress());
+                            let runs: Vec<crate::shadow::CardSpan> = if whole.iter().any(|s| Arc::ptr_eq(s, shadow)) {
+                                vec![shadow.card_run(0, usize::MAX)]
+                            } else {
+                                ranges.iter().map(|&(a, b)| shadow.card_run(a, b)).collect()
+                            };
+                            CARD_PASSES[0].fetch_add(runs.len() as u64, Ordering::Relaxed);
+                            CARD_PASSES[1].fetch_add(runs.iter().map(|r| u64::from(r.pieces)).sum::<u64>(), Ordering::Relaxed);
+                            for run in runs {
+                                let constants = [run.first, run.skew, size as u32, run.pieces, 0, 0];
+                                groups += u64::from(run.pieces);
+                                list.SetComputeRoot32BitConstants(0, 6, constants.as_ptr().cast(), 0);
+                                list.Dispatch(run.pieces, 1, 1);
+                            }
+                        }
+                        if !is_native {
+                            crate::cardzones::layer_close(list);
+                        }
+                        crate::submitzones::host(|| list.Close())
+                    })()
+                };
+                if let Err(e) = recorded {
+                    if is_native {
+                        work.native.as_mut().unwrap().disable(e);
+                        continue;
+                    }
+                    fail(format_args!("host copies in the card's memory could not be brought up to date ({e})"));
+                }
+                break (sync, is_native);
             };
-            let (allocator, list) = &sync;
-            // SAFETY: the list's last run finished (it ran ahead of a
-            // submission that was waited for, and came back after that);
-            // live buffers, and the ranges lie in them.
-            let recorded = unsafe {
-                (|| -> windows::core::Result<()> {
-                    crate::submitzones::host(|| -> windows::core::Result<()> {
-                        allocator.Reset()?;
-                        list.Reset(allocator, None)
-                    })?;
-                    crate::cardzones::layer(list, true, "layer: card copies brought up to date");
-                    let copies = |shadow: &crate::shadow::Shadow, staging: &ID3D12Resource, ranges: &[(usize, usize)]| {
-                        for &(a, b) in ranges {
-                            list.CopyBufferRegion(&shadow.buffer, a as u64, staging, a as u64, (b - a) as u64);
-                            crate::shadow::CARD_STATS[0].fetch_add((b - a) as u64, Ordering::Relaxed);
-                        }
-                        crate::shadow::CARD_STATS[1].fetch_add(ranges.len() as u64, Ordering::Relaxed);
-                    };
-                    // All copies first, then one barrier, then all passes.
-                    let mut barriers = Vec::new();
-                    for (shadow, ranges) in &dirty {
-                        let Some((staging, before, _)) = shadow.card_sides() else {
-                            continue;
-                        };
-                        copies(shadow, staging, ranges);
-                        if before.is_some() && !ranges.is_empty() {
-                            barriers.push(transition(
-                                &shadow.buffer,
-                                D3D12_RESOURCE_STATE_COPY_DEST,
-                                D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE,
-                            ));
-                        }
-                    }
-                    if !barriers.is_empty() {
-                        list.ResourceBarrier(&barriers);
-                    }
-                    for (shadow, ranges) in &dirty {
-                        let Some((_, before, size)) = shadow.card_sides() else {
-                            continue;
-                        };
-                        let Some(before) = before else {
-                            continue;
-                        };
-                        // No twin (it cost the card the copy's size again,
-                        // 399 MB in one run): `before` holds a 128-bit hash
-                        // of each 64 KiB piece. The pieces just sent up are
-                        // hashed again, all of them the first time; the
-                        // compare after the lists hashes the declared
-                        // pieces and flags those whose hash is another.
-                        list.SetComputeRootSignature(&work.root);
-                        list.SetPipelineState(&work.pso);
-                        list.SetComputeRootShaderResourceView(1, shadow.buffer.GetGPUVirtualAddress());
-                        list.SetComputeRootUnorderedAccessView(2, before.GetGPUVirtualAddress());
-                        list.SetComputeRootUnorderedAccessView(3, work.differs.0.GetGPUVirtualAddress());
-                        let runs: Vec<crate::shadow::CardSpan> = if whole.iter().any(|s| Arc::ptr_eq(s, shadow)) {
-                            vec![shadow.card_run(0, usize::MAX)]
-                        } else {
-                            ranges.iter().map(|&(a, b)| shadow.card_run(a, b)).collect()
-                        };
-                        CARD_PASSES[0].fetch_add(runs.len() as u64, Ordering::Relaxed);
-                        CARD_PASSES[1].fetch_add(runs.iter().map(|r| u64::from(r.pieces)).sum::<u64>(), Ordering::Relaxed);
-                        for run in runs {
-                            let constants = [run.first, run.skew, size as u32, run.pieces, 0, 0];
-                            list.SetComputeRoot32BitConstants(0, 6, constants.as_ptr().cast(), 0);
-                            list.Dispatch(run.pieces, 1, 1);
-                        }
-                    }
-                    crate::cardzones::layer_close(list);
-                    crate::submitzones::host(|| -> windows::core::Result<()> {
-                        list.Close()?;
-                        self.queues[crate::queues::GRAPHICS].ExecuteCommandLists(&[Some(list.cast()?)]);
-                        Ok(())
-                    })?;
-                    Ok(())
-                })()
-            };
-            if let Err(e) = recorded {
-                fail(format_args!("host copies in the card's memory could not be brought up to date ({e})"));
+            let (sync, is_native) = sync;
+            let graphics = &self.queues[crate::queues::GRAPHICS];
+            let submitted = crate::submitzones::host(|| -> windows::core::Result<()> {
+                if is_native {
+                    work.native.as_mut().unwrap().submit(graphics, &sync.1, groups)?;
+                } else {
+                    // SAFETY: a closed DIRECT list, held by this flight.
+                    unsafe { graphics.ExecuteCommandLists(&[Some(sync.1.cast()?)]) };
+                }
+                Ok(())
+            });
+            if let Err(e) = submitted {
+                fail(format_args!("the buffer upload and hash list could not be submitted ({e})"));
             }
             self.card_sent(crate::queues::GRAPHICS);
-            used.push((false, sync));
+            if is_native {
+                native_sync = Some(sync);
+            } else {
+                used.push((false, sync));
+            }
         }
         // Behind the send-up, in a list of their own (every buffer starts
         // it in the common state and is in one state there: a copy's
@@ -9573,6 +9667,7 @@ impl Host {
         let held: Vec<Arc<crate::shadow::Shadow>> = copies.into_iter().flat_map(|c| [c.src, c.dst]).collect();
         drop(order);
         let mut plan = CardPlan {
+            native_sync,
             ranges: Vec::new(),
             check: None,
             _synced: dirty.into_iter().map(|(shadow, _)| shadow).chain(held).collect(),
@@ -9720,6 +9815,9 @@ impl Host {
         let Some(work) = work.as_mut() else {
             return;
         };
+        if let Some(sync) = plan.native_sync {
+            work.native.as_mut().unwrap().recycle(sync);
+        }
         for (check, list) in plan.lists {
             if check { work.check.push(list) } else { work.sync.push(list) }
         }
@@ -10467,8 +10565,14 @@ impl Host {
             // whose signal is on that queue.
             || unsafe { self.queues[queue].Wait(fence, value) },
         ) {
-            Ok(false) => return false,
-            Ok(true) => {}
+            Ok(sent) => {
+                if let Some(proof) = &self.coverage {
+                    proof.ordered(queue, waited[queue]);
+                }
+                if !sent {
+                    return false;
+                }
+            }
             Err(e) => fail(format_args!("a host queue could not be told to wait for the other ({e})")),
         }
         crate::queues::waited(queue, why);
@@ -10591,8 +10695,12 @@ impl Host {
     fn signal(&self, submitted: &mut [u64; 2], queue: usize) -> windows::core::Result<u64> {
         submitted[queue] += 1;
         let value = submitted[queue];
+        let before = self.coverage.as_ref().map(|proof| proof.before_signal(queue));
         // SAFETY: our queue and its fence.
         unsafe { self.queues[queue].Signal(&self.fences[queue], value) }?;
+        if let (Some(proof), Some(copy)) = (&self.coverage, before) {
+            proof.signalled(queue, value, copy);
+        }
         self.signalled[queue].store(value, Ordering::Release);
         Ok(value)
     }
@@ -10603,6 +10711,7 @@ impl Host {
     /// this one was not told to wait for (diagnostics).
     fn send_lists(
         &self,
+        mixed: bool,
         submitted: &mut [u64; 2],
         queue: usize,
         lists: &[Option<ID3D12CommandList>],
@@ -10612,7 +10721,11 @@ impl Host {
         if !lists.is_empty() {
             crate::cardzones::sending(self, queue);
             // SAFETY: closed lists and our queue.
-            unsafe { self.queues[queue].ExecuteCommandLists(lists) };
+            if mixed {
+                self.send_mixed(queue, lists)?;
+            } else {
+                unsafe { self.queues[queue].ExecuteCommandLists(lists) };
+            }
             crate::cardzones::sample::observe::submitted(queue, lists.len());
         }
         #[cfg(feature = "diagnostics")]
@@ -10639,6 +10752,7 @@ impl Host {
     /// counts ([`late_met`]).
     fn send_groups(
         &self,
+        mixed: bool,
         submitted: &mut [u64; 2],
         queue: usize,
         lists: &[Option<ID3D12CommandList>],
@@ -10648,14 +10762,18 @@ impl Host {
             if start < end {
                 crate::cardzones::sending(self, queue);
                 // SAFETY: closed lists and our queue.
-                unsafe { self.queues[queue].ExecuteCommandLists(&lists[start..end]) };
+                if mixed {
+                    self.send_mixed(queue, &lists[start..end])?;
+                } else {
+                    unsafe { self.queues[queue].ExecuteCommandLists(&lists[start..end]) };
+                }
                 crate::cardzones::sample::observe::submitted(queue, end - start);
             }
             let value = self.signal(submitted, queue)?;
             crate::queues::marked(queue);
             Ok::<_, windows::core::Error>(value)
         })?;
-        let last = self.send_lists(submitted, queue, &lists[start..])?;
+        let last = self.send_lists(mixed, submitted, queue, &lists[start..])?;
         Ok((marks, last))
     }
 
@@ -10664,6 +10782,10 @@ impl Host {
     fn pending_flights(&self, of: usize, floor: u64) -> Option<u64> {
         let latest = self.signalled[of].load(Ordering::Acquire);
         if latest <= floor {
+            return None;
+        }
+        if self.coverage.as_ref().is_some_and(|proof| proof.covers_scan(of, latest)) {
+            opt22::SCANS.fetch_add(1, Ordering::Relaxed);
             return None;
         }
         // SAFETY: a plain query.
@@ -10757,7 +10879,12 @@ impl Host {
                 let mut waited = self.copy_waited.lock().unwrap_or_else(|e| e.into_inner());
                 let bypassed = self.copy_progress.unmap_is_covered(waited[queue]);
                 crate::cardzones::sample::observe::copy_tiles_scope(bypassed);
-                if !bypassed {
+                if self.deps.overlap && !bypassed
+                    && let Some(pieces) = self.copy_progress.unmap_piece_target(waited[queue])
+                {
+                    self.order_copy_to(queue, &mut waited[queue], pieces);
+                    opt27::UNMAP.fetch_add(1, Ordering::Relaxed);
+                } else if !bypassed {
                     self.order_copy(queue, &mut waited[queue]);
                 }
             },
@@ -10845,7 +10972,7 @@ impl Host {
     fn graphics_lists(&self, g: &Touch, floor: u64, completed: Option<u64>) {
         use crate::queues::{COMPUTE, GRAPHICS};
         let Some(deps) = self.flights(COMPUTE, FlightScope::Dependencies(floor), completed, |flights, covered| {
-            across(g, flights.map(|f| (f.fence, f.touch_ref())), covered, floor)
+            self.deps.scan(g, flights, covered, floor, 0)
         })
         else {
             return;
@@ -10886,7 +11013,7 @@ impl Host {
         use crate::queues::{COMPUTE, GRAPHICS};
         let mut found = [0; 2];
         if let Some(deps) = self.flights(GRAPHICS, FlightScope::Dependencies(floor), completed, |flights, covered| {
-            across(c, flights.map(|f| (f.fence, f.touch_ref())), covered, floor)
+            self.deps.scan(c, flights, covered, floor, need.0)
         }) {
             crate::queues::unordered(COMPUTE, deps.unordered);
             need = furthest_wait(need, (deps.shared, crate::queues::WHY_SHARED));
@@ -11088,7 +11215,7 @@ impl Host {
             self.graphics_lists(&touch, 0, None);
         }
         let fence = crate::submitzones::host(|| {
-            self.send_lists(&mut submitted, crate::queues::GRAPHICS, &[list.list.cast().ok()])
+            self.send_lists(false, &mut submitted, crate::queues::GRAPHICS, &[list.list.cast().ok()])
         });
         self.card_sent(crate::queues::GRAPHICS);
         let fence = match fence {
@@ -11281,6 +11408,7 @@ impl Host {
         let (lock, before) = ((locked - called).as_micros() as u64, (started - locked).as_micros() as u64);
         #[cfg(feature = "diagnostics")]
         crate::copystat::add(crate::copystat::C::Submissions, 1);
+        let mut mixed = false;
         let mut lists: Vec<Option<ID3D12CommandList>> = Vec::with_capacity(2 * runs.len());
         // Where each run's lists start in `lists`.
         #[cfg(feature = "diagnostics")]
@@ -11436,6 +11564,7 @@ impl Host {
                 && list.is_title()
                 && !had_deferred
                 && list.skippable_after_steps()
+                && list.opt28.command().is_none()
             {
                 // Only skip empty title-owned command lists (never internal layer
                 // lists such as present(), rt, capture, or passrec, which record
@@ -11453,6 +11582,14 @@ impl Host {
                 // owning reference through send_groups, without a driver
                 // QueryInterface for every submitted graphics list.
                 lists.push(Some(list.list.clone().into()));
+                if late && !own && list.is_title() {
+                    list.opt32.submitted(queue);
+                }
+                // Include a native tail in exactly this list's signal group.
+                if let Some(cmd) = list.opt28.command() {
+                    mixed = true;
+                    lists.push(Some(cmd));
+                }
                 // Frame generation's colour without the interface: a copy this list recorded
                 // before the title's interface composite is the frame's (`crate::hudless`).
                 crate::hudless::submitted(list.take_hudless());
@@ -11465,6 +11602,7 @@ impl Host {
                 ends.push(lists.len());
             }
         }
+        let title_list_count = lists.len();
         // Copies of the textures the title reads by raw address
         // (`crate::copyback`), behind the lists that wrote them; every
         // host texture's layouts are as the lists leave them.
@@ -11597,7 +11735,7 @@ impl Host {
         // work while they may run; the lists behind the other queue's
         // flights they need. (Every signal of a host queue is made under the
         // submission lock: the next on `queue` is this submission's first.)
-        let touch = if late {
+        let mut touch = if late {
             let from = submitted[queue];
             if own {
                 let t = Box::new(Touch::of(runs, card.as_ref(), &noted, from));
@@ -11664,7 +11802,7 @@ impl Host {
                 // thread queued it: the lists may read what any of them
                 // copies.
                 self.behind_copies(queue);
-                self.send_groups(&mut submitted, queue, &lists, &ends)
+                self.send_groups(mixed, &mut submitted, queue, &lists, &ends)
             });
             self.card_sent(queue);
             clock.end(StepTime::Submit);
@@ -11673,6 +11811,14 @@ impl Host {
                 Ok(sent) => sent,
                 Err(e) => fail(format_args!("a submission sent ahead could not be followed by a signal ({e})")),
             };
+            // Exclude any native tail, layer list, card compare or copy-back
+            // (even one that did not require a layout change).
+            if self.deps.overlap && queue == crate::queues::GRAPHICS && !own && !mixed
+                && title_list_count == lists.len() && card.is_none() && back.is_empty()
+                && !marks.is_empty() && let Some(t) = &mut touch
+            {
+                opt27::mark(t, runs, &groups_of, &marks, fence);
+            }
             let mut closed: Vec<Closed> = Vec::new();
             let mut backs: Vec<(usize, usize)> = Vec::new();
             let mut writes: Vec<(usize, crate::queue::Written, usize, u64)> = Vec::new();
@@ -11747,7 +11893,7 @@ impl Host {
             let started = std::time::Instant::now();
             // SAFETY: closed lists; the fence and event are ours.
             unsafe {
-                let waited = self.send_lists(&mut submitted, crate::queues::GRAPHICS, group).and_then(|value| {
+                let waited = self.send_lists(mixed, &mut submitted, crate::queues::GRAPHICS, group).and_then(|value| {
                     self.card_sent(crate::queues::GRAPHICS);
                     self.fences[crate::queues::GRAPHICS].SetEventOnCompletion(value, self.event)
                 });
@@ -12361,6 +12507,8 @@ impl HostList {
     /// What the list kept for its last recording goes. Only after the
     /// list's last submission finished.
     fn clear(&self) {
+        self.opt28.clear();
+        self.opt32.clear();
         self._alive.used();
         self.id.store(fresh_id(), Ordering::Relaxed);
         {
@@ -12433,6 +12581,9 @@ impl HostList {
         // (By what the title asks: unordered access to a depth texture,
         // which its host copy's flags do not allow, writes its twin.)
         let write = wanted & WRITE_STATES != 0;
+        if wanted != 0 {
+            self.opt32.texture(copy, write);
+        }
         let class = use_class(wanted);
         let (before, _new) = {
             let mut named = self.named.lock().unwrap_or_else(|e| e.into_inner());
@@ -13145,6 +13296,7 @@ impl HostList {
         len: usize,
         ask: Ask,
     ) {
+        self.opt32.buffer(shadow, address, len, false);
         let mut deferred = self.deferred();
         let key = (std::sync::Arc::as_ptr(shadow) as usize, address, len);
         if deferred.refreshed.insert(key) {
@@ -13165,6 +13317,7 @@ impl HostList {
         len: usize,
         ask: Ask,
     ) {
+        self.opt32.buffer(shadow, address, len, false);
         let mut deferred = self.deferred();
         // Apart from a plain refresh of the same range.
         let key = (std::sync::Arc::as_ptr(shadow) as usize, address, len | 1 << 63);
@@ -13181,6 +13334,7 @@ impl HostList {
         address: usize,
         len: usize,
     ) {
+        self.opt32.buffer(shadow, address, len, true);
         self.deferred()
             .copies
             .push(Step::GpuWrite(shadow.clone(), address, len));
@@ -15351,6 +15505,7 @@ impl Meter {
         let planes = crate::resource::PLANES[0].swap(0, Ordering::Relaxed) as f64 / frames;
         // Copies in the card's memory (`crate::shadow::cards`).
         let card = crate::shadow::card_stats();
+        crate::opt40::card(&card);
         #[cfg(feature = "diagnostics")]
         let slow = crate::watch::slow_asks();
         // Over the same frames as the counts above.
@@ -18136,6 +18291,17 @@ impl Host {
             .map_or(0, |d| d.DedicatedVideoMemory as u64)
     }
 
+    /// The local Opt24 machine-code audit only covered this Windows adapter.
+    pub(crate) fn opt24_adapter(&self) -> bool {
+        !on_wine() && self.is_amd() && self.adapter.as_ref()
+            .and_then(|adapter| unsafe { adapter.GetDesc1() }.ok())
+            .is_some_and(|d| {
+                let end = d.Description.iter().position(|&c| c == 0).unwrap_or(d.Description.len());
+                d.VendorId == 0x1002 && d.DeviceId == 0x744c
+                    && String::from_utf16_lossy(&d.Description[..end]).trim() == "AMD Radeon RX 7900 XTX"
+            })
+    }
+
     /// Whether the host GPU adapter is an AMD GPU ([`amd_adapter`]).
     pub(crate) fn is_amd(&self) -> bool {
         self.adapter
@@ -19500,7 +19666,7 @@ mod lazy_touch_and_submit_tests {
     #[test]
     fn flight_touch_pending_materializes_lazily_and_caches() {
         let touch = FlightTouch::Pending {
-            noted: PreludeNotes { moves: vec![11, 22], read: vec![33, 44] },
+            noted: PreludeNotes { moves: vec![11, 22], read: vec![33, 44], ..PreludeNotes::default() },
             from: 42,
             built: std::sync::OnceLock::new(),
         };
@@ -19892,6 +20058,8 @@ pub(crate) mod pix_test_support {
         let host_list = HostList {
             list,
             list7,
+            opt28: opt28::Slot::default(),
+            opt32: opt32::Slot::default(),
             deferred: Mutex::default(),
             held_lately: std::array::from_fn(|_| std::sync::atomic::AtomicUsize::new(0)),
             scratch: Mutex::default(),

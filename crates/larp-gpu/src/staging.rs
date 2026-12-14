@@ -247,16 +247,14 @@ pub(crate) struct Want {
 /// guard keeps VRAM-constrained (e.g. 8 GiB) adapters on host `UPLOAD` memory
 /// once local usage nears budget.
 ///
-/// On native Windows (`on_wine == false`), keeps the existing `UPLOAD` path
-/// unchanged until native Windows ReBAR / 8 GiB VRAM behavior is separately
-/// verified.
+/// Native Windows keeps UPLOAD except for the bounded Opt35 arena trial.
 fn allocate_staging<T>(
-    on_wine: bool,
+    try_mapped: bool,
     within_budget: impl FnOnce() -> bool,
     try_card: impl FnOnce() -> Option<T>,
     try_upload: impl FnOnce() -> Option<T>,
 ) -> Option<T> {
-    if on_wine && within_budget() {
+    if try_mapped && within_budget() {
         try_card().or_else(try_upload)
     } else {
         try_upload()
@@ -269,11 +267,19 @@ impl Want {
     pub(crate) fn make(self) -> Option<Made> {
         let host = host()?;
         let bytes = if self.own { self.len } else { ARENA };
+        let native = !crate::host::on_wine() && crate::opt40::arena(bytes, self.own);
         let (buffer, data) = allocate_staging(
-            crate::host::on_wine(),
+            crate::host::on_wine() || native,
             || crate::cardmem::may_place(bytes),
-            || host.card_mapped_buffer(crate::hostmem::Pool::Upload, bytes),
-            || host.upload_buffer(crate::hostmem::Pool::Upload, bytes),
+            || {
+                let allocation = host.card_mapped_buffer(crate::hostmem::Pool::Upload, bytes);
+                if native && allocation.is_some() { crate::opt40::tally(15, bytes); }
+                allocation
+            },
+            || {
+                if native { crate::opt40::tally(16, bytes); }
+                host.upload_buffer(crate::hostmem::Pool::Upload, bytes)
+            },
         )?;
         if !self.own {
             let name = self.name;

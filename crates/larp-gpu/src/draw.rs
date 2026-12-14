@@ -8,6 +8,8 @@
 //! stencil reference, topology, targets) is set on the host list as the
 //! title sets it.
 
+mod opt26;
+
 use std::sync::Mutex;
 use std::sync::atomic::{AtomicU64, Ordering};
 
@@ -2504,6 +2506,20 @@ impl SentInput {
         self.index = None;
     }
 
+    // Leave unchanged leading and trailing slots bound. Unknown slots,
+    // including nulls after ClearState, must still be explicitly written.
+    fn vertex_span(&mut self, views:&[D3D12_VERTEX_BUFFER_VIEW], trim:bool)->Option<std::ops::Range<usize>> {
+        if !trim {return self.vertex_changed(views).then_some(0..views.len());}
+        let start=views.iter().zip(&self.vertex).take_while(|(a,b)| a==b).count();
+        let mut end=views.len();
+        if start==end {return None;}
+        while end>start && self.vertex.get(end-1)==Some(&views[end-1]) {end-=1;}
+        if self.vertex.len()<end {self.vertex.resize(end,D3D12_VERTEX_BUFFER_VIEW::default());}
+        self.vertex[start..end].copy_from_slice(&views[start..end]);
+        crate::opt40::tally(20,(start+views.len()-end) as u64);
+        Some(start..end)
+    }
+
     fn vertex_changed(&mut self, views: &[D3D12_VERTEX_BUFFER_VIEW]) -> bool {
         if self.vertex.get(..views.len()) == Some(views) {
             return false;
@@ -2520,6 +2536,20 @@ impl SentInput {
         self.index.replace(view) != Some(view)
     }
 }
+#[test]
+fn opt39_trim_preserves_the_same_vertex_state() {
+    let mut a=SentInput::default();
+    let mut b=SentInput::default();
+    let null=D3D12_VERTEX_BUFFER_VIEW::default();
+    let v=D3D12_VERTEX_BUFFER_VIEW{BufferLocation:91,..null};
+    for (views,span) in [(&[null,v,null][..],Some(0..3)),(&[null,null,null],Some(1..2)),
+        (&[null],None),(&[v,null],Some(0..1)),(&[v,null,null,null],Some(3..4)),(&[],None)] {
+        a.vertex_changed(views);
+        assert_eq!(b.vertex_span(views,true),span);
+        assert_eq!(a.vertex,b.vertex);
+    }
+}
+
 #[cfg(test)]
 mod names_the_same_tests {
     use super::{OWED, names_the_same, sized_for};
@@ -3733,9 +3763,9 @@ impl State {
                 self.input_copies.push((false, shadow, v.address, u64::from(v.size)));
             }
             let views = &views[..count];
-            if self.sent_input.vertex_changed(views) {
+            if let Some(span)=self.sent_input.vertex_span(views,crate::opt40::batch()) {
                 // SAFETY: an open list; the views name live host buffers.
-                unsafe { l.IASetVertexBuffers(0, Some(views)) };
+                unsafe { l.IASetVertexBuffers(span.start as u32, Some(&views[span])) };
             } else {
                 if !views.is_empty() {
                     crate::cardzones::sample::saved(crate::cardzones::sample::Saved::Vertex);
@@ -4772,7 +4802,15 @@ impl State {
     /// Runs a dispatch on the host. `threads`: x, y and z count threads
     /// (`DispatchX` with the hardware's `USE_THREAD_DIMENSIONS`), else
     /// thread groups.
-    pub(crate) fn dispatch(&mut self, list: &HostList, x: u32, y: u32, z: u32, threads: bool) {
+    pub(crate) fn dispatch(
+        &mut self,
+        list: &HostList,
+        x: u32,
+        y: u32,
+        z: u32,
+        threads: bool,
+        split: &mut Option<(HostList, crate::host::opt28::Job)>,
+    ) {
         if crate::pipeline::is_skipped(self.pipeline as This) {
             DROPPED.fetch_add(1, Ordering::Relaxed);
             #[cfg(feature = "diagnostics")]
@@ -4808,6 +4846,7 @@ impl State {
             once!("dispatch: dropped, with a graphics pipeline");
             return;
         }
+        let eligible = self.opt26_prepare(p);
         if !self.bind(list, p, true) {
             DROPPED.fetch_add(1, Ordering::Relaxed);
             return;
@@ -4825,23 +4864,28 @@ impl State {
         list.note_program(|| self.program_text("dispatch"));
         #[cfg(feature = "diagnostics")]
         let recorded = self.record_before(list, true, || format!("dispatch {x}x{y}x{z}"));
-        match group_base(p) {
-            Some((param, dword)) if x > crate::indirect::PART => {
-                // More than the host runs in one dimension: in parts.
-                // SAFETY: an open list with everything set; the parameter
-                // and dword are the pipeline's.
-                unsafe {
-                    let mut base = 0;
-                    while base < x {
-                        self.sent.compute_word(list, param, dword, base);
-                        list.list.Dispatch((x - base).min(crate::indirect::PART), y, z);
-                        base += crate::indirect::PART;
+        if eligible {
+            *split = self.opt26_record(list, p, [x, y, z]);
+        }
+        if split.is_none() {
+            match group_base(p) {
+                Some((param, dword)) if x > crate::indirect::PART => {
+                    // More than the host runs in one dimension: in parts.
+                    // SAFETY: an open list with everything set; the parameter
+                    // and dword are the pipeline's.
+                    unsafe {
+                        let mut base = 0;
+                        while base < x {
+                            self.sent.compute_word(list, param, dword, base);
+                            list.list.Dispatch((x - base).min(crate::indirect::PART), y, z);
+                            base += crate::indirect::PART;
+                        }
+                        self.sent.compute_word(list, param, dword, 0);
                     }
-                    self.sent.compute_word(list, param, dword, 0);
                 }
+                // SAFETY: an open list with everything set.
+                _ => unsafe { list.list.Dispatch(x, y, z) },
             }
-            // SAFETY: an open list with everything set.
-            _ => unsafe { list.list.Dispatch(x, y, z) },
         }
         #[cfg(feature = "diagnostics")]
         crate::passrec::after(list, recorded);
@@ -7517,7 +7561,10 @@ impl State {
         let ran = match kind {
             DRAW | INDEXED => self.prepare(list, kind == INDEXED),
             MESH => self.prepare_for(list, false, true),
-            DISPATCH => self.bind(list, p, true),
+            DISPATCH => {
+                opt26::indirect(p);
+                self.bind(list, p, true)
+            }
             _ => false,
         };
         if !ran {

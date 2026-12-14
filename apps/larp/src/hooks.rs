@@ -1337,6 +1337,9 @@ static PHASE_NAMES: std::sync::OnceLock<Vec<(&'static str, &'static str)>> = std
 extern "system" fn phase_invoke(phase: usize) -> u64 {
     // SAFETY: the address the detour stored, of the function's moved start.
     let original: extern "system" fn(usize) -> u64 = unsafe { std::mem::transmute(PHASE_INVOKE.load(Ordering::Acquire)) };
+    if !larp_tracy::ON && !larp_hle::cardzones::phase_sampling() {
+        return original(phase);
+    }
     // SAFETY: the title's record of the phase, which it is about to read.
     let id = unsafe { ((phase + PHASE_ID.load(Ordering::Relaxed)) as *const u32).read_unaligned() };
     let names = PHASE_NAMES.get().and_then(|names| names.get(id as usize)).copied();
@@ -1347,16 +1350,20 @@ extern "system" fn phase_invoke(phase: usize) -> u64 {
     result
 }
 
-/// In a build that is a profiler's client: detours the title's call of a
+/// In a profiler build or the Opt40 short sample: detours the title's call of a
 /// render phase in the image at `base`, if it is a build we have it for,
 /// so the zones of the card's time are grouped by the phase whose work
 /// they are. Call before the title runs.
 pub fn render_phases(blake3_hex: &str, base: usize) {
-    if !larp_tracy::ON {
+    let sampled = larp_hle::cardzones::phases_requested();
+    if !larp_tracy::ON && !sampled {
         return;
     }
     const WITHOUT: &str = "the zones of the card's time are not grouped by the title's phases";
     let Some(phases) = larp_game::hooks::hooks(blake3_hex).and_then(|h| h.render_phases) else {
+        if sampled {
+            tracing::info!("Opt40 phase_hook active=0 names=0");
+        }
         tracing::warn!("hook: none for this build (render phases): {WITHOUT}");
         return;
     };
@@ -1377,8 +1384,18 @@ pub fn render_phases(blake3_hex: &str, base: usize) {
     // SAFETY: the table is for this exact image (its hash), mapped at
     // `base`, and no title code runs yet.
     match unsafe { larp_loader::detour(base + f.rva, f.entry, f.rip_relative, phase_invoke as *const () as usize, &PHASE_INVOKE) } {
-        Ok(()) => tracing::debug!("hook: frame_render_phase_invoke at title+{:#x} (render phases)", f.rva),
-        Err(e) => tracing::warn!("hook: frame_render_phase_invoke at title+{:#x} not placed: {e}; {WITHOUT} (render phases)", f.rva),
+        Ok(()) => {
+            if sampled {
+                tracing::info!("Opt40 phase_hook active=1 names={}", phases.names.len());
+            }
+            tracing::debug!("hook: frame_render_phase_invoke at title+{:#x} (render phases)", f.rva);
+        }
+        Err(e) => {
+            if sampled {
+                tracing::info!("Opt40 phase_hook active=0 names={}", phases.names.len());
+            }
+            tracing::warn!("hook: frame_render_phase_invoke at title+{:#x} not placed: {e}; {WITHOUT} (render phases)", f.rva);
+        }
     }
 }
 

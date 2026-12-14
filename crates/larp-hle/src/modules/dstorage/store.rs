@@ -638,6 +638,10 @@ pub(crate) struct FileId {
 }
 
 impl FileId {
+    pub(super) fn asset_path(&self) -> &str {
+        &self.path
+    }
+
     pub(crate) fn of(path: &str, file: &std::fs::File) -> Option<FileId> {
         let meta = file.metadata().ok()?;
         let path: Box<str> = path.to_lowercase().into();
@@ -778,6 +782,17 @@ impl Reader {
 
 thread_local! {
     static READER: RefCell<Reader> = const { RefCell::new(Reader::new()) };
+}
+
+/// Called only between jobs on this reader's worker. Keep its handle and
+/// common small scratch. The optional large allocation is no longer read.
+pub(super) fn trim_idle_reader() -> u64 {
+    READER.with_borrow_mut(|reader| {
+        if reader.scratch.capacity() <= 256 << 10 {
+            return 0;
+        }
+        std::mem::take(&mut reader.scratch).capacity() as u64
+    })
 }
 
 /// A stored result read back: the thread-local scratch buffer returned on

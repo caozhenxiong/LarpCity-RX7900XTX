@@ -39,7 +39,7 @@ struct Through {
 }
 
 /// The most levels times layers [`alias`] copies (a cube of nine levels).
-const ALIAS_PARTS: u32 = 54;
+pub(crate) const ALIAS_PARTS: u32 = 54;
 
 // SAFETY: a device-local buffer only lists record copies with.
 unsafe impl Send for Through {}
@@ -52,8 +52,8 @@ static THROUGH: Mutex<Option<HashMap<usize, Arc<Through>>>> = Mutex::new(None);
 /// Brings `placed`, the texture of a view the title placed in the memory
 /// of `source` in another format (`crate::resource::alias_of`), up to date
 /// with what the host wrote to `source`: the texels of every level and
-/// layer are copied as they are, through a buffer (the host copies between
-/// two formats of one texel width in no other way). Recorded the first time
+/// layer are copied as they are, through a buffer unless the direct packed
+/// lighting reinterpretation is enabled and legal. Recorded the first time
 /// the list reads the view
 /// and again whenever the list used `source` in another way since (wrote
 /// it).
@@ -69,10 +69,12 @@ pub(crate) fn alias(list: &HostList, placed: This, source: This) -> bool {
         return false;
     };
     let Some(host) = host() else { return false };
-    let through = {
+    let through = if crate::barriers::direct_alias(from, to) {
+        None
+    } else {
         let mut map = THROUGH.lock().unwrap_or_else(|e| e.into_inner());
         let map = map.get_or_insert_with(HashMap::new);
-        match map.get(&(placed as usize)) {
+        Some(match map.get(&(placed as usize)) {
             Some(through) => through.clone(),
             None => {
                 // SAFETY: live textures.
@@ -153,7 +155,7 @@ pub(crate) fn alias(list: &HostList, placed: This, source: This) -> bool {
                 map.insert(placed as usize, through.clone());
                 through
             }
-        }
+        })
     };
     let first = list.first_use(placed as usize);
     // Copied at the list's first use of the view and again after a write
@@ -167,6 +169,17 @@ pub(crate) fn alias(list: &HostList, placed: This, source: This) -> bool {
         return true;
     }
     crate::list::uses(list, placed, COPY_DEST);
+    crate::formatviews::add(crate::formatviews::N::Copies, 1);
+    crate::barriers::note_alias(through.is_none());
+    let Some(through) = through else {
+        #[cfg(feature = "diagnostics")]
+        list.note_op(|| format!("direct packed alias copy of {source:?} into {placed:?}"));
+        // SAFETY: the original list.uses calls above retain both textures
+        // in copy-compatible layouts, with the same dependency bookkeeping
+        // as the staged path. direct_alias checked the live native pair.
+        unsafe { list.list.CopyResource(to, from) };
+        return true;
+    };
     let part = |texture: &ID3D12Resource, index: usize| D3D12_TEXTURE_COPY_LOCATION {
         // SAFETY: a borrowed pointer the location never releases.
         pResource: unsafe { std::mem::transmute_copy(texture) },
@@ -188,7 +201,6 @@ pub(crate) fn alias(list: &HostList, placed: This, source: This) -> bool {
         D3D12_RESOURCE_STATE_COPY_SOURCE,
         D3D12_RESOURCE_STATE_COPY_DEST,
     );
-    crate::formatviews::add(crate::formatviews::N::Copies, 1);
     #[cfg(feature = "diagnostics")]
     list.note_op(|| format!("alias copy of {source:?} into {placed:?}"));
     // The timing run's slowest programs: what this copy moves.

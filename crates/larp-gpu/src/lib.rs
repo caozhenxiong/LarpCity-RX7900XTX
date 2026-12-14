@@ -120,6 +120,7 @@ pub mod sharpen;
 mod memory;
 mod shadow;
 mod safecopy;
+mod opt40;
 mod staging;
 #[cfg(feature = "diagnostics")]
 mod nullviews;

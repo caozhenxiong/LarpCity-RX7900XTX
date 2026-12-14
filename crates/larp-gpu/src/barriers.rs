@@ -60,7 +60,8 @@
 //!   the twin to the depth texture ([`Read::twins`]). The entry's sync
 //!   and access are also passed as a global barrier, which orders the
 //!   twin's writes and reads: the texture barrier does not name the twin.
-//! - Everything else, the subresource range and the flags, is the title's.
+//! - The flags are the title's. On the AMD trial, adjacent disjoint ranges
+//!   can share one native transition after the original entries are tracked.
 //!
 //! What the layer records of its own on a title texture outside these: at
 //! a submission, ahead of or behind its lists (uploads, the copy back of
@@ -88,6 +89,9 @@ use windows::Win32::Graphics::Direct3D12::{
 use windows::core::Interface;
 
 use crate::host::HostList;
+
+mod ranges;
+pub(crate) use ranges::{direct_alias, note_alias, opt25_report};
 
 // D3D12_BARRIER_SYNC bits.
 pub(crate) const SYNC_NONE: u32 = 0;
@@ -1067,6 +1071,9 @@ pub(crate) fn title_groups(list: &HostList, count: u32, groups: *const u8) -> bo
         for (texture, &(at, says)) in read.textures.iter().zip(&read.says) {
             list.stated(&read.copies[at], texture.sub, texture.layout[1], says);
         }
+        // List dependencies and submission-time state retain every original
+        // entry. Only the commands sent to this host list are compacted.
+        ranges::compact(read);
         for (_, at, twin, sub) in read.twins.iter().filter(|t| !t.0) {
             list.twin_out(&read.copies[*at], twin, *sub);
         }

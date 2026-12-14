@@ -180,6 +180,9 @@ static UNTRANSLATED: AtomicU64 = AtomicU64::new(0);
 /// Programs replaced without a translation (an interface from the layout and the file).
 static WITHOUT: AtomicU64 = AtomicU64::new(0);
 
+mod opt24;
+mod opt38;
+
 /// What the folder [`open`] read holds, taken just before [`read`]: its path
 /// and every file of it and of its variant folders, by name and bytes
 /// ([`folder_identity`]).
@@ -190,6 +193,8 @@ static READ_IDENTITY: OnceLock<[u8; 32]> = OnceLock::new();
 /// and why the folder was not read, and what it holds ([`READ_IDENTITY`]).
 pub(crate) fn identity() -> [u8; 32] {
     let mut hash = blake3::Hasher::new();
+    opt24::identify(&mut hash);
+    opt38::identify(&mut hash);
     hash.update(&[u8::from(switched_off())]);
     // The hashes `read` leaves to the translated game shaders.
     let native = std::env::var("LARP_NATIVE_SHADERS").unwrap_or_default();
@@ -324,6 +329,8 @@ pub fn open() -> Result<(), String> {
             folder().and_then(|dir| {
                 // Before the files load: an edit while reading changes this, so it fails closed.
                 let _ = READ_IDENTITY.set(folder_identity(&dir));
+                opt24::load(&dir);
+                opt38::load(&dir);
                 read(&dir).map(compact)
             })
         })
@@ -1022,7 +1029,11 @@ fn initialized_nvidia_shadow_info<T>(
 /// usable one, in place of `host`'s code, with the structure views it
 /// declares added to the interface. The file's path when it did.
 pub fn apply(hash: &str, stage: &str, host: &mut HostShader) -> Option<&'static Path> {
-    let base = entry(hash, stage)?;
+    // A proven same-interface variant must leave the translator's metadata
+    // intact. Never override a replacement already supplied by the runtime.
+    let Some(base) = entry(hash, stage) else {
+        return opt24::apply(hash, stage, host).or_else(|| opt38::apply(hash, stage, host));
+    };
     let o3_variant = pick_heap_variant(hash, stage, base);
     let od_variant = base.od.as_deref().and_then(|f| pick_heap_variant(hash, stage, f));
     let env = std::env::var("LARP_NVIDIA_SHADOW_REPLACE").ok();

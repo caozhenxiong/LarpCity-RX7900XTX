@@ -1,3 +1,24 @@
 /target
 **/*.rs.bk
 
+# Machine-local inputs, generated binaries and performance traces
+/crates/larp-formats/src/bcpack-tables.bin
+/rx7900xtx/local/
+__pycache__/
+*.pyc
+*.dxil
+*.dll
+*.exe
+*.pdb
+*.zip
+*.rpf
+*.dmp
+*.rgp
+*.log
+game-dir.txt
+user.env
+/cache/
+/data/
+/logs/
+/bin/
+

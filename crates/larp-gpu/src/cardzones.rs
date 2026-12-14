@@ -96,6 +96,8 @@
 //! timestamp between, and the report scales what the first took.
 
 pub mod latency;
+mod phase;
+pub use phase::{phase_id, phase_sampling, phases_requested};
 pub(crate) mod sample;
 
 use crate::host::HostList;
@@ -175,6 +177,7 @@ thread_local! {
 /// the work recorded meanwhile. For a hook around a stretch of the
 /// title's recording, which puts back what it got.
 pub fn title_records(what: Option<&'static str>) -> Option<&'static str> {
+    phase::set_id(what);
     SCOPE.replace(what)
 }
 
@@ -897,15 +900,28 @@ struct Sum {
     longest: u64,
 }
 
-/// [`Sum`]s by mark name, per host queue.
-static SUMS: [Mutex<Option<std::collections::HashMap<String, Sum>>>; 2] = [const { Mutex::new(None) }; 2];
+/// The phase and program partitions share the exact same timestamp range
+/// and change windows under the existing per-queue lock.
+#[derive(Default)]
+struct QueueSums {
+    work: std::collections::HashMap<String, Sum>,
+    phases: Option<phase::Bins>,
+}
+
+static SUMS: [Mutex<Option<QueueSums>>; 2] = [const { Mutex::new(None) }; 2];
 
 /// Adds a landed list's stretches to the sums of `queue`.
 fn sum(queue: usize, marks: &[Mark], t: &[u64]) {
     let mut sums = SUMS[queue].lock().unwrap_or_else(|e| e.into_inner());
-    let sums = sums.get_or_insert_with(Default::default);
+    let QueueSums { work: sums, phases } = sums.get_or_insert_with(|| QueueSums {
+        phases: phases_requested().then(phase::Bins::default),
+        ..Default::default()
+    });
     for (k, mark) in marks.iter().enumerate() {
         let ticks = t[k + 1].saturating_sub(t[k]);
+        if let Some(bins) = phases.as_mut() {
+            bins.add(mark.scope, &mark.name, ticks);
+        }
         let s = match sums.get_mut(mark.name.as_ref()) {
             Some(s) => s,
             None => sums.entry(mark.name.as_ref().to_owned()).or_default(),
@@ -1108,6 +1124,7 @@ pub(crate) fn report() {
             continue;
         };
         let ms = |ticks: u64| ticks as f64 * 1e3 / hz as f64;
+        let sums = sums.work;
         queues[queue] = (sums.values().map(|s| ms(s.ticks)).sum::<f64>() / frames, sums.len());
         let tag = ["", " (compute queue)"][queue];
         let mut work = WorkTicks::default();
@@ -1374,7 +1391,7 @@ mod owner_landed_tests {
     /// The sum under `name` on the graphics queue, if a list landed one.
     fn summed(name: &str) -> Option<Sum> {
         let sums = SUMS[crate::queues::GRAPHICS].lock().unwrap();
-        sums.as_ref().and_then(|sums| sums.get(name).copied())
+        sums.as_ref().and_then(|sums| sums.work.get(name).copied())
     }
 
     /// With a D3D12 device and the sums on (the switch is read once, so it

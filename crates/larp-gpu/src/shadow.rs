@@ -293,8 +293,7 @@ pub(crate) fn card_hash_bytes(size: u64) -> u64 {
 /// and below 1 GiB (the compare counts in 32 bits), and the
 /// host has what it takes (`Host::card_ready`).
 fn card_for(size: u64) -> Option<ID3D12Resource> {
-    let (least, most) = (CARD_LEAST, CARD_MOST);
-    if size < least || size >= 1 << 30 {
+    if size < CARD_LEAST || size >= 1 << 30 {
         return None;
     }
     let host = host()?;
@@ -308,17 +307,21 @@ fn card_for(size: u64) -> Option<ID3D12Resource> {
         return None;
     }
     // Only while the card has room by the layer's budget
-    // (`crate::cardmem::may_place`), and [`CARD_MOST`] at most.
+    // (`crate::cardmem::may_place`). Opt34 may lift CARD_MOST on the XTX.
     if !crate::cardmem::may_place(size) {
         return None;
     }
-    if CARD_BYTES[0].fetch_add(size, Ordering::Relaxed) + size > most {
+    let most = crate::opt40::mirror_limit(size, CARD_MOST);
+    let reserved = CARD_BYTES[0].fetch_add(size, Ordering::Relaxed) + size;
+    if reserved > most {
         CARD_BYTES[0].fetch_sub(size, Ordering::Relaxed);
         return None;
     }
     let buffer = host.uav_buffer(crate::hostmem::Pool::Copies, size);
     if buffer.is_none() {
         CARD_BYTES[0].fetch_sub(size, Ordering::Relaxed);
+    } else if reserved > CARD_MOST {
+        crate::opt40::tally(13, size);
     }
     buffer
 }

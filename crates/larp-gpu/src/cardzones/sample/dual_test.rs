@@ -18,7 +18,7 @@ const OTHER: [&str; 2] = ["layer: Opt07 graphics test", "layer: Opt07 compute te
 fn opt07_sample_on_dual_queues() {
     larp_core::logging::init();
     assert!(requested() && paged() && !active() && !times());
-    assert!(matches!(tag(), "Opt07" | "Opt10" | "Opt13" | "Opt16" | "Opt19"));
+    assert!(matches!(tag(), "Opt07" | "Opt10" | "Opt13" | "Opt16" | "Opt19" | "Opt25" | "Opt30" | "Opt40"));
     let host = crate::host::host().expect("D3D12 device");
     // SAFETY: plain device object creation. Each real host queue gets a
     // separate fence with independent signal values.
@@ -45,7 +45,12 @@ fn opt07_sample_on_dual_queues() {
     {
         let lists = std::array::from_fn::<_, 2, _>(|queue| {
             let list = host.new_list().unwrap();
+            let phases = crate::cardzones::phases_requested();
+            let split = count / 2;
             for n in 0..count {
+                if phases && (n == 0 || n == split) {
+                    crate::cardzones::title_records(if n == 0 { Some("phase 19: indirect lighting") } else { None });
+                }
                 let (key, label) = if n % 2 == 0 {
                     (1, SHADER[queue])
                 } else {
@@ -91,6 +96,15 @@ fn opt07_sample_on_dual_queues() {
             last_tick[queue] = last;
             let data = SUMS[queue].lock().unwrap();
             let data = data.as_ref().expect("timestamp spans landed on this queue");
+            if crate::cardzones::phases_requested() {
+                let bins = data.phases.as_ref().expect("phase totals on this queue");
+                let split = count / 2;
+                assert_eq!(bins.sample(19), (split as u64, tick(split) - first));
+                assert_eq!(bins.sample(0), ((count - split) as u64, last - tick(split)));
+            } else {
+                assert!(data.phases.is_none());
+            }
+            let data = &data.work;
             assert_eq!(data.len(), 2);
             assert_eq!(data[SHADER[queue]].stretches, count.div_ceil(2) as u64);
             assert_eq!(data[OTHER[queue]].stretches, (count / 2) as u64);

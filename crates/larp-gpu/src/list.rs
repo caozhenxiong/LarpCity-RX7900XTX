@@ -343,9 +343,26 @@ fn idle_list() -> Option<crate::host::HostList> {
     Some(list)
 }
 
+fn dispatch_title(this: This, x: u32, y: u32, z: u32, threads: bool) {
+    let mut split = None;
+    with_state(this, |list, state| state.dispatch(list, x, y, z, threads, &mut split));
+    let Some((fresh, job)) = split else { return };
+    // SAFETY: like cut_with, recording has exclusive access. The borrow
+    // and state guard above have ended. No open queries or PIX ranges.
+    let list = unsafe { &mut *this.cast_mut().cast::<List>() };
+    let current = list.host.as_ref().expect("dispatch prefix");
+    current.opt28_attach(job);
+    current.close();
+    let done = list.host.replace(fresh).expect("dispatch prefix");
+    let waits = std::mem::take(&mut list.gate);
+    list.earlier.push(Part { waits, host: done });
+    let host = list.host.as_ref().expect("dispatch continuation");
+    list.state.lock().unwrap_or_else(|e| e.into_inner()).replay(host);
+}
+
 /// A host list open for recording on one of this thread's allocators (for
 /// the part after a cut): one that has run, or a new one.
-fn fresh_list() -> Option<crate::host::HostList> {
+pub(crate) fn fresh_list() -> Option<crate::host::HostList> {
     match idle_list() {
         Some(list) => {
             list.open();
@@ -2343,12 +2360,12 @@ mod state {
     pub(super) extern "system" fn dispatch(this: This, x: u32, y: u32, z: u32) {
         let _zone = larp_tracy::zone_fine!("list: dispatch");
         super::count_dispatch();
-        with_state(this, |list, s| s.dispatch(list, x, y, z, false));
+        super::dispatch_title(this, x, y, z, false);
     }
     /// `DispatchX`; `threads`: x, y and z count threads.
     pub(super) fn dispatch_x(this: This, x: u32, y: u32, z: u32, threads: bool) {
         super::count_dispatch();
-        with_state(this, |list, s| s.dispatch(list, x, y, z, threads));
+        super::dispatch_title(this, x, y, z, threads);
     }
     /// `DispatchMesh(x, y, z)` (the PC method of List6); the title's mesh
     /// programs take `x` groups only.

@@ -119,6 +119,7 @@ pub(super) fn emit(window: u8, frames: f64, draws: f64, transition: bool, missed
         else {
             continue;
         };
+        let super::super::QueueSums { work: sums, phases } = sums;
         if hz == 0 || frames <= 0.0 || sums.is_empty() {
             continue;
         }
@@ -155,6 +156,9 @@ pub(super) fn emit(window: u8, frames: f64, draws: f64, transition: bool, missed
             ms(work.other_layer),
             ms(work.other)
         );
+        if let Some(bins) = phases {
+            bins.emit(window, queue, scale);
+        }
         rank(window, queue, "graphics", draws, scale);
         rank(window, queue, "compute", dispatches, scale);
     }

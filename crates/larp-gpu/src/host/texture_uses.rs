@@ -35,6 +35,10 @@ impl TextureUses {
         self.all.contains_key(key)
     }
 
+    pub(super) fn has_moves(&self) -> bool {
+        !self.moved.is_empty()
+    }
+
     // Return both the required order and the title-write diagnostic.
     // Sparse hazards: two directed lookups. Dense hazards: walk the
     // smaller side once. Read/read alone never establishes an order.

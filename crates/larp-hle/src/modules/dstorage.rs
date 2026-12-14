@@ -35,6 +35,8 @@ use larp_formats::bcpack::{self, Tables};
 use larp_gpu::mips::Destination;
 
 mod destinations;
+mod opt30;
+mod opt36;
 mod scratch;
 mod stats;
 mod store;
@@ -297,13 +299,15 @@ struct File {
     /// What the decoded-result store knows it by (`None`: its size and
     /// time could not be read; nothing of it is stored).
     id: Option<store::FileId>,
+    ahead: Option<Box<opt36::Stream>>,
 }
 
 impl File {
     /// `seeks`: whether the drive under `file` pays for seeks (`None`: the
     /// host can't tell). Reads go side by side only where it's known not to.
     fn new(file: std::fs::File, seeks: Option<bool>, id: Option<store::FileId>) -> Self {
-        File { file, readers: Mutex::new(Vec::new()), no_readers: AtomicBool::new(seeks != Some(false)), id }
+        let ahead = opt36::open(&file, seeks, id.as_ref());
+        File { file, readers: Mutex::new(Vec::new()), no_readers: AtomicBool::new(seeks != Some(false)), id, ahead }
     }
 
     /// A handle of its own for one read: a returned one, else `file`
@@ -510,7 +514,7 @@ struct Lane {
     /// entries not written, reads running, and failures not yet reported.
     reads: VecDeque<(u64, QueuedRequest, Stamp, Option<Destination>)>,
     statuses: VecDeque<(u64, Status)>,
-    /// Running sequences in start order, bounded by the worker count.
+    /// Running sequences in start order, at most two per worker.
     /// Their destination ranges already live in the requests held by the
     /// workers. Keep the allocation when a lane drains between submissions.
     running: Vec<u64>,
@@ -656,6 +660,32 @@ fn depth_now() -> (usize, usize) {
         .fold((0, 0), |(w, r), l| (w + l.reads.len(), r + l.running.len()))
 }
 
+// Opt25: sample worker phases only in the monitored mode. Write encloses
+// decode and store on some paths, so it is deliberately not counted here.
+// These counters are worker-local and reset for each job.
+thread_local! {
+    static ASSET_US: std::cell::Cell<[u64; 3]> = const { std::cell::Cell::new([0; 3]) };
+}
+
+#[inline]
+fn asset_timed<T>(phase: Phase, f: impl FnOnce() -> T) -> T {
+    if !larp_gpu::cardzones::latency::asset_timing() {
+        return stats::timed(phase, f);
+    }
+    let slot = match phase {
+        Phase::Read => 0,
+        Phase::Inflate | Phase::Unpack => 1,
+        Phase::Store => 2,
+        Phase::Write => return stats::timed(phase, f),
+    };
+    let start = std::time::Instant::now();
+    let out = stats::timed(phase, f);
+    let mut totals = ASSET_US.get();
+    totals[slot] += start.elapsed().as_micros() as u64;
+    ASSET_US.set(totals);
+    out
+}
+
 /// A worker: runs the next read of the most deserving queue.
 fn work(scheduler: &'static Scheduler) {
     #[cfg(windows)]
@@ -666,18 +696,41 @@ fn work(scheduler: &'static Scheduler) {
             windows_sys::Win32::System::Threading::THREAD_PRIORITY_BELOW_NORMAL,
         );
     }
+    let stream = opt30::enabled();
+    let mut cold = opt30::Cold::default();
+    let mut pending: Option<(Job, Option<std::ops::Range<usize>>)> = None;
     let mut lanes = scheduler.lock();
     let mut scratch = scratch::Scratch::default();
     loop {
-        let Some(mut job) = lanes.start() else {
+        let (mut job, mut staged, pair) = if let Some((job, input)) = pending.take() {
+            // Already started, even if the joint read failed and this job must retry.
+            (job, input, None)
+        } else if let Some(mut job) = lanes.start() {
+            let pair = if stream { opt30::claim(&mut lanes, &mut job) } else { None };
+            (job, None, pair)
+        } else {
             lanes = scheduler.work.wait(lanes).unwrap_or_else(|e| e.into_inner());
             continue;
         };
         drop(lanes);
         let timing = larp_gpu::cardzones::latency::enabled()
             .then(|| (job.queued.pending_us(), std::time::Instant::now()));
+        if timing.is_some() && larp_gpu::cardzones::latency::asset_timing() {
+            ASSET_US.set([0; 3]);
+        }
         stats::started(job.queued);
-        let result = execute(&job.request, job.into.as_ref(), &mut scratch);
+        if let Some((second, pair)) = pair {
+            let ok = opt30::load(&job.request, &pair, &mut scratch.source);
+            staged = ok.then_some(pair.first);
+            pending = Some((second, ok.then_some(pair.second)));
+        }
+        let result = if let Some(range) = staged {
+            execute_inner(&job.request, job.into.as_ref(), &mut scratch, Some(range))
+        } else {
+            execute(&job.request, job.into.as_ref(), &mut scratch)
+        };
+        let execution = timing.filter(|_| larp_gpu::cardzones::latency::asset_timing())
+            .map(|(_, start)| start.elapsed().as_micros() as u64);
         // Release source staging budget before synchronous mip landing so another
         // queued read can enter staging without waiting on GPU upload scheduling.
         if matches!(job.into, Some(Destination::Buffer(_))) && job.staging > 0 {
@@ -707,7 +760,24 @@ fn work(scheduler: &'static Scheduler) {
             } else {
                 job.request.source_size
             };
-            larp_gpu::cardzones::latency::storage(u64::from(bytes), cached, queued, start.elapsed().as_micros() as u64);
+            let elapsed = start.elapsed().as_micros() as u64;
+            if let Some(us) = execution {
+                // The queued request still owns the source. Keep execute
+                // (cache/read/decode/write) separate from completion, which
+                // can include mip landing, scheduling and worker preemption.
+                let path = if result.is_err() {
+                    ":failed"
+                } else if job.request.options & MEMORY_SOURCE != 0 {
+                    ":memory"
+                } else {
+                    file_id(&job.request).map_or("", store::FileId::asset_path)
+                };
+                larp_gpu::cardzones::latency::asset(path, u64::from(bytes), cached, queued, us, elapsed.saturating_sub(us), ASSET_US.get());
+            }
+            larp_gpu::cardzones::latency::storage(u64::from(bytes), cached, queued, elapsed);
+        }
+        if stream {
+            cold.observe(&job, served, &mut scratch);
         }
         // Release the file handle before taking the scheduler lock and before
         // `Lanes::finish` publishes status completion.
@@ -722,6 +792,16 @@ fn work(scheduler: &'static Scheduler) {
 }
 
 impl Lanes {
+    fn winner(&self) -> Option<(u64, u64, u64)> {
+        self.lanes.iter()
+            .filter_map(|(&id, l)| {
+                let (seq, req, _, _) = l.reads.front()?;
+                Some(((self.clock[l.class], l.class, l.clock, *seq), id, *seq, staging_bytes(req)))
+            })
+            .min_by_key(|&(key, ..)| key)
+            .map(|(_, id, seq, bytes)| (id, seq, bytes))
+    }
+
     /// Starts the next read of the class with the least virtual time, from
     /// its lane that has started the fewest bytes, if the staging buffer
     /// has room for it (or nothing else holds any). If the winning lane's
@@ -747,14 +827,7 @@ impl Lanes {
         let key = |l: &Lane, seq: u64| (clock[l.class], l.class, l.clock, seq);
         let fits = |bytes: u64| staged == 0 || staged.saturating_add(bytes) <= staging;
 
-        let (_, winner_id, winner_seq, winner_staging) = self
-            .lanes
-            .iter()
-            .filter_map(|(&id, l)| {
-                let (seq, req, _, _) = l.reads.front()?;
-                Some((key(l, *seq), id, *seq, staging_bytes(req)))
-            })
-            .min_by_key(|&(k, _, _, _)| k)?;
+        let (winner_id, winner_seq, winner_staging) = self.winner()?;
 
         let id = if fits(winner_staging) {
             if self.blocked.is_some_and(|b| b.seq == winner_seq) {
@@ -862,7 +935,10 @@ impl Lanes {
             let seq = self.next_seq;
             self.next_seq += 1;
             match command {
-                Command::Read(request, into) => lane.reads.push_back((seq, request, now, into)),
+                Command::Read(request, into) => {
+                    opt36::submitted(&request);
+                    lane.reads.push_back((seq, request, now, into));
+                }
                 Command::Status(mut status) => {
                     status.submitted = now;
                     lane.statuses.push_back((seq, status));
@@ -1267,6 +1343,15 @@ fn fail(request: &Request, hr: HRESULT, why: &str) -> HRESULT {
 /// Reads, inflates and/or unpacks, and writes one request; how it was
 /// served.
 fn execute(request: &Request, into: Option<&Destination>, scratch: &mut scratch::Scratch) -> Result<Served, HRESULT> {
+    execute_inner(request, into, scratch, None)
+}
+
+fn execute_inner(
+    request: &Request,
+    into: Option<&Destination>,
+    scratch: &mut scratch::Scratch,
+    staged: Option<std::ops::Range<usize>>,
+) -> Result<Served, HRESULT> {
     let _zone = larp_tracy::zone!("dstorage: request", "{} B", request.destination_size);
     let options = request.options;
     let fail = |hr: HRESULT, why: &str| fail(request, hr, why);
@@ -1309,7 +1394,9 @@ fn execute(request: &Request, into: Option<&Destination>, scratch: &mut scratch:
         // faults into the guard like the title's own writes.
         // Opening title pages before file I/O leaves them exposed throughout
         // the disk wait, and reports a write even if no bytes could be read.
-        let bytes = if options & MEMORY_SOURCE == 0 {
+        let bytes = if let Some(range) = staged {
+            Some(Cow::Borrowed(&scratch.source[range]))
+        } else if options & MEMORY_SOURCE == 0 {
             Some(read_source(request, &mut scratch.source).map_err(|hr| fail(hr, "reading the plain source"))?)
         } else { None };
         return stats::timed(Phase::Write, || {
@@ -1326,7 +1413,7 @@ fn execute(request: &Request, into: Option<&Destination>, scratch: &mut scratch:
     // The store: a BCPack request from a file it holds is written from
     // there, through the same destination path as a decode.
     let wanted = store::wanted(request, file_id(request));
-    let stored = wanted.as_ref().and_then(|w| stats::timed(Phase::Store, || w.get()));
+    let stored = wanted.as_ref().and_then(|w| asset_timed(Phase::Store, || w.get()));
     if let (Some(wanted), Some(stored)) = (&wanted, stored) {
         let bytes = stored.bytes();
         if store::check() {
@@ -1345,13 +1432,19 @@ fn execute(request: &Request, into: Option<&Destination>, scratch: &mut scratch:
         })?;
         return Ok(Served::Stored);
     }
-    let source = unpacked_source(request, bc, scratch)?;
+    let source = if let Some(range) = staged {
+        debug_assert_eq!(options, ZLIB);
+        Cow::Borrowed(&scratch.source[range])
+    } else {
+        unpacked_source(request, bc, scratch)?
+    };
     let mut kept = None;
     stats::timed(Phase::Write, || {
         into_destination(request, into, size, |out| {
             let n = unpack(request, bc, tables, &source, out)?;
+            opt30::levels(request, n);
             if let Some(wanted) = &wanted {
-                kept = stats::timed(Phase::Store, || wanted.keep(&out[..n]));
+                kept = asset_timed(Phase::Store, || wanted.keep(&out[..n]));
             }
             Ok(n)
         })
@@ -1397,7 +1490,7 @@ fn unpacked_source<'a>(request: &'a Request, bc: u8, scratch: &'a mut scratch::S
 /// `tables`, else zlib. Returns the bytes it produced.
 fn unpack(request: &Request, bc: u8, tables: Option<&Tables>, source: &[u8], out: &mut [u8]) -> Result<usize, HRESULT> {
     match tables {
-        Some(tables) => stats::timed(Phase::Unpack, || bcpack::decode(bc, source, out, tables))
+        Some(tables) => asset_timed(Phase::Unpack, || bcpack::decode(bc, source, out, tables))
             .map(|()| out.len())
             .map_err(|e| fail(request, INVALID_DATA, &e.to_string())),
         None => inflate(source, out).map_err(|hr| fail(request, hr, "zlib")),
@@ -1409,7 +1502,7 @@ fn unpack(request: &Request, bc: u8, tables: Option<&Tables>, source: &[u8], out
 /// nothing says that is required.
 fn inflate(source: &[u8], out: &mut [u8]) -> Result<usize, HRESULT> {
     let _zone = larp_tracy::zone!("dstorage: inflate");
-    stats::timed(Phase::Inflate, || inflate_into(source, out))
+    asset_timed(Phase::Inflate, || inflate_into(source, out))
 }
 
 fn inflate_into(source: &[u8], out: &mut [u8]) -> Result<usize, HRESULT> {
@@ -1497,7 +1590,7 @@ fn read_source<'a>(request: &'a Request, scratch: &'a mut Vec<u8>) -> Result<Cow
 /// Fills `out` (the source size) from the request's file or memory.
 fn read_into(request: &Request, out: &mut [u8]) -> Result<(), HRESULT> {
     let _zone = larp_tracy::zone!("dstorage: read");
-    stats::timed(Phase::Read, || read_from(request, out))
+    asset_timed(Phase::Read, || read_from(request, out))
 }
 
 fn read_from(request: &Request, out: &mut [u8]) -> Result<(), HRESULT> {
@@ -1509,6 +1602,12 @@ fn read_from(request: &Request, out: &mut [u8]) -> Result<(), HRESULT> {
     // SAFETY: a file object we created; `QueuedRequest` holds a reference on
     // it until the request finishes.
     let state = &unsafe { &*request.source.cast::<Instance<File>>() }.state;
+    if request.options == ZLIB
+        && let Some(ahead) = &state.ahead
+        && ahead.copy(request.offset, out)
+    {
+        return Ok(());
+    }
     let reader = state.reader();
     let file = reader.as_ref().unwrap_or(&state.file);
     let mut done = 0;
@@ -1709,6 +1808,7 @@ mod queue_tests {
             readers: Mutex::new(Vec::new()),
             no_readers: AtomicBool::new(false),
             id: None,
+            ahead: None,
         };
         let (mut a, mut b) = (state.reader().unwrap(), state.reader().unwrap());
         let handles = [state.file.as_raw_handle(), a.as_raw_handle(), b.as_raw_handle()];
@@ -1789,6 +1889,7 @@ mod queue_tests {
             readers: Mutex::new(Vec::new()),
             no_readers: AtomicBool::new(false),
             id: None,
+            ahead: None,
         };
         assert!(state.reader().is_none());
         assert!(state.no_readers.load(Ordering::Relaxed));
@@ -1873,7 +1974,7 @@ mod queue_tests {
         assert_eq!(dstorage_workers_for(Some(16), 0), 1);
     }
 
-    fn test_lanes(staging: u64) -> Lanes {
+    pub(super) fn test_lanes(staging: u64) -> Lanes {
         Lanes {
             lanes: HashMap::new(),
             destinations: Default::default(),
@@ -1889,7 +1990,7 @@ mod queue_tests {
         }
     }
 
-    fn test_req(source_size: u32, options: u64) -> Request {
+    pub(super) fn test_req(source_size: u32, options: u64) -> Request {
         Request {
             options,
             destination: std::ptr::null_mut(),
@@ -1943,13 +2044,13 @@ mod queue_tests {
         assert_eq!(lanes.lanes[&1].unsubmitted.capacity(), capacity.unwrap());
     }
 
-    fn status_array_for_test(count: u32) -> Array {
+    pub(super) fn status_array_for_test(count: u32) -> Array {
         let mut raw = std::ptr::null_mut();
         assert_eq!(create_status_array(std::ptr::null(), count, std::ptr::null(), std::ptr::null(), &mut raw), S_OK);
         raw.cast()
     }
 
-    fn test_status(array: Array, index: u32) -> Command {
+    pub(super) fn test_status(array: Array, index: u32) -> Command {
         add_ref_instance(array);
         unsafe { &*array }.state.entries[index as usize].store(E_PENDING, Ordering::Release);
         Command::Status(Status { array, index, submitted: Stamp::now() })
@@ -2353,7 +2454,7 @@ mod queue_tests {
         release(q);
     }
 
-    fn open_file_for_test(path: &std::path::Path) -> *mut Instance<File> {
+    pub(super) fn open_file_for_test(path: &std::path::Path) -> *mut Instance<File> {
         use std::os::windows::ffi::OsStrExt;
         let wide: Vec<u16> = path.as_os_str().encode_wide().chain([0]).collect();
         let mut raw = std::ptr::null_mut();

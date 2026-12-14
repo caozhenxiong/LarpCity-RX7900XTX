@@ -9,6 +9,9 @@ const LATEST: u8 = 14;
 const SAMPLE: u8 = 4;
 const OPT06: (u8, u8) = (16, 32);
 const OPT19: (u8, u8) = (12, 24);
+// Start while the first sustained high-draw stretch is still in view.
+// Keep the same bounded sampling cost; do not profile loading transitions.
+const OPT25: (u8, u8) = (4, 32);
 const MAX_REPORTS: u8 = 8;
 const STREAK: u8 = 3;
 
@@ -26,7 +29,7 @@ pub(crate) fn opt07() -> bool {
 
 #[inline]
 pub(super) fn stream_enabled() -> bool {
-    matches!(queue_tag(), Some("Opt13" | "Opt16" | "Opt19"))
+    matches!(queue_tag(), Some("Opt13" | "Opt16" | "Opt19" | "Opt25" | "Opt30" | "Opt40"))
 }
 
 fn queue_tag() -> Option<&'static str> {
@@ -39,6 +42,9 @@ fn queue_tag() -> Option<&'static str> {
             "opt13" => Some("Opt13"),
             "opt16" => Some("Opt16"),
             "opt19" => Some("Opt19"),
+            "opt25" => Some("Opt25"),
+            "opt30" => Some("Opt30"),
+            "opt40" => Some("Opt40"),
             _ => None,
         }
     })
@@ -48,7 +54,7 @@ pub(super) use capture::{allocation_failed, extra_pages};
 
 #[inline(always)]
 pub(crate) fn paged() -> bool {
-    matches!(mode(), Some(OPT06 | OPT19))
+    matches!(mode(), Some(OPT06 | OPT19 | OPT25))
 }
 
 pub(crate) fn tag() -> &'static str {
@@ -64,7 +70,9 @@ static ACTIVE: AtomicBool = AtomicBool::new(false);
 
 fn schedule(value: &str) -> Option<(u8, u8)> {
     let v = value.trim();
-    if v.eq_ignore_ascii_case("opt19") {
+    if v.eq_ignore_ascii_case("opt25") || v.eq_ignore_ascii_case("opt30") || v.eq_ignore_ascii_case("opt40") {
+        Some(OPT25)
+    } else if v.eq_ignore_ascii_case("opt19") {
         Some(OPT19)
     } else if v.eq_ignore_ascii_case("opt06")
         || v.eq_ignore_ascii_case("opt07")
@@ -157,8 +165,8 @@ impl Run {
         }
         let n = draws.round_ties_even();
         let heavy = n.is_finite() && n >= 9_000.0;
-        let adaptive = matches!((early, latest), OPT06 | OPT19);
-        let streak = if (early, latest) == OPT19 { 2 } else { STREAK };
+        let adaptive = matches!((early, latest), OPT06 | OPT19 | OPT25);
+        let streak = if matches!((early, latest), OPT19 | OPT25) { 2 } else { STREAK };
         if !self.started {
             self.streak = if heavy { self.streak + 1 } else { 0 };
             if n.is_finite() && n >= 5_000.0 {
@@ -240,6 +248,7 @@ impl Run {
             }
             reported = true;
             let scale = 1e3 / (hz as f64 * frames);
+            let sums = sums.work;
             let graphics = sums
                 .get("Opt05 graphics")
                 .map_or(0.0, |s| s.ticks as f64 * scale);
@@ -340,6 +349,24 @@ mod tests {
     }
 
     #[test]
+    fn opt25_covers_early_busy_stretch_in_reference_route() {
+        let mode = schedule("opt25").unwrap();
+        let mut run = Run::default();
+        // Report 9 through 18 of the reference run. The trigger window
+        // itself is not part of the timed work.
+        for n in [11370., 4876., 6897., 10212.] {
+            assert_eq!(run.step(n, mode), Step::Idle);
+        }
+        assert_eq!(run.step(10460., mode), Step::Begin);
+        for n in [8118., 9283., 10372., 10279.] {
+            assert_eq!(run.step(n, mode), Step::Read);
+        }
+        assert_eq!(run.step(10513., mode), Step::Finish);
+        assert_eq!((run.heavy, run.sampled), (4, 5));
+        assert_eq!(run.step(11000., mode), Step::Idle);
+    }
+
+    #[test]
     fn opt19_starts_earlier_but_still_requires_two_busy_reports() {
         let mut run = Run::default();
         let mode = schedule("opt19").unwrap();
@@ -370,7 +397,7 @@ mod tests {
 
     #[test]
     fn no_menu_trigger_and_no_indefinite_wait_for_busy_scenes() {
-        for key in ["opt04", "opt05", "opt06", "opt07", "opt10", "opt13", "opt16", "opt19"] {
+        for key in ["opt04", "opt05", "opt06", "opt07", "opt10", "opt13", "opt16", "opt19", "opt25", "opt30", "opt40"] {
             let mode = schedule(key).unwrap();
             let mut run = Run::default();
             for _ in 0..100 {
@@ -418,7 +445,7 @@ fn opt05_sample_on_real_list() {
         }
         landed(GRAPHICS, &list, Sending::default());
         assert_eq!(
-            SUMS[GRAPHICS].lock().unwrap().as_ref().unwrap()["compute test"].stretches,
+            SUMS[GRAPHICS].lock().unwrap().as_ref().unwrap().work["compute test"].stretches,
             1
         );
         after_report(9000.0, 140.0, false);
@@ -489,7 +516,7 @@ fn opt06_sample_on_real_list() {
         {
             let m = list.zones.marks();
             let data = SUMS[GRAPHICS].lock().unwrap();
-            let data = data.as_ref().unwrap();
+            let data = &data.as_ref().unwrap().work;
             assert_eq!(data["compute a1b2c3d4"].stretches, n.div_ceil(2) as u64);
             assert_eq!(
                 data["draws: vertex 1234 + pixel abcd"].stretches,

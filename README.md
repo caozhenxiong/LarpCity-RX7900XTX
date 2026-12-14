@@ -1,4 +1,26 @@
-# LarpCity (`larp`)
+# LarpCity · RX 7900 XTX
+
+本仓库基于本地 LarpCity 1.3.1 AMD 源码快照，包含截至 Opt40 的图形运行时、资源预读、着色器实验、监控脚本和测试。当前版本的离线测试与游戏内实测分开记录。
+
+- [Opt40 改动、运行配置及回退说明](rx7900xtx/opt40/README.md)
+- [Opt38 着色器验证流程](rx7900xtx/opt40/shader/README.md)
+- 上游自动化工作流存放在 `.github/upstream-workflows/`，在这个分支上不会自动执行。
+
+### 从新克隆构建
+
+仓库只保存源码和配套文档。编译前从匹配版本的原始源码包取出 BCPack 静态查找表，放到 `crates/larp-formats/src/bcpack-tables.bin`。此文件由编译器通过 `include_bytes!` 读取，保留在本机。可在仓库根目录用 PowerShell 校验并构建。
+
+```powershell
+$table = 'crates/larp-formats/src/bcpack-tables.bin'
+if ((Get-FileHash -LiteralPath $table -Algorithm SHA256 -ErrorAction Stop).Hash -ne '1F1D4760419202BB5672F0C428CE51E456B5D08FBAEC8F371D043FD94E01C36B') {
+    throw 'BCPack table does not match this source revision.'
+}
+cargo build --release --locked -p larp --bin larp
+```
+
+游戏文件、存档、运行库、DXIL 编译产物、管线缓存、实测日志和本机配置均不随仓库提供。Opt40 启动脚本用于配套的本地安装目录，直接克隆后需另行准备运行环境。下方保留上游说明和许可信息。
+
+## LarpCity (`larp`)
 
 [![CI](https://github.com/larpcity/larp/actions/workflows/ci.yml/badge.svg)](https://github.com/larpcity/larp/actions/workflows/ci.yml)
 [![Latest Release](https://img.shields.io/github/v/release/larpcity/larp?label=latest%20stable)](https://github.com/larpcity/larp/releases/latest)

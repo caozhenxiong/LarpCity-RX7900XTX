@@ -39,7 +39,7 @@ static TARGETS: [AtomicU64; 2] = [const { AtomicU64::new(0) }; 2];
 
 #[inline]
 pub(crate) fn targets_bound(saved: bool) {
-    if super::queue_tag() == Some("Opt19") {
+    if matches!(super::queue_tag(), Some("Opt19" | "Opt25" | "Opt30" | "Opt40")) {
         TARGETS[usize::from(saved)].fetch_add(1, Relaxed);
     }
 }
@@ -144,12 +144,23 @@ pub(super) fn report(draws: f64, frames: f64, transition: bool) {
     let [tiles, scoped, covered] = SCOPES.each_ref().map(|v| v.swap(0, Relaxed));
     if super::stream_enabled() {
         crate::cardzones::latency::report(report);
-        if tag == "Opt19" {
+        if tag == "Opt40" {
+            crate::opt40::report(report);
+            if sampling != 0 { crate::host::opt32::report(report); }
+        }
+        if matches!(tag, "Opt30" | "Opt40") {
+            crate::host::opt28::report(report);
+        }
+        if matches!(tag, "Opt25" | "Opt30" | "Opt40") {
+            crate::host::opt25_report(report);
+            crate::barriers::opt25_report(report);
+        }
+        if matches!(tag, "Opt19" | "Opt25" | "Opt30" | "Opt40") {
             crate::pipeline::prefetch_report(report);
             let [bound, reused] = TARGETS.each_ref().map(|v| v.swap(0, Relaxed));
             let [alloc, spare, allocated, recycled] = crate::cardzones::latency::take_spill();
             tracing::info!(
-                "Opt19 render report={report} frames={frames:.0} draws={draws:.0} sampling={sampling} transition={transition} \
+                "{tag} render report={report} frames={frames:.0} draws={draws:.0} sampling={sampling} transition={transition} \
                  om_bound={bound} om_saved={reused} scratch_new={alloc} scratch_reused={spare} \
                  scratch_new_bytes={allocated} scratch_reused_bytes={recycled}"
             );

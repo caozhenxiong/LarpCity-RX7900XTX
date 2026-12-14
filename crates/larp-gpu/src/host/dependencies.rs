@@ -65,6 +65,16 @@ impl<'a> Iterator for Flights<'a> {
     }
 }
 
+impl DoubleEndedIterator for Flights<'_> {
+    fn next_back(&mut self) -> Option<Self::Item> {
+        let (queue, floor) = (self.queue, self.floor);
+        self.line.by_ref().rev().find_map(|item| match item {
+            Late::Run(flight) if flight.queue == queue && flight.fence > floor => Some(flight),
+            _ => None,
+        })
+    }
+}
+
 #[derive(Debug, PartialEq, Eq)]
 pub(super) struct Across {
     pub(super) shared: u64,
@@ -175,6 +185,8 @@ mod tests {
         assert_eq!(fences(0, 1), [7, 9]);
         assert_eq!(fences(1, 3), [5]);
         assert!(fences(0, 9).is_empty());
+        let reversed = Flights::new(&line, 0, 1).rev().map(|f| f.fence).collect::<Vec<_>>();
+        assert_eq!(reversed, [9, 7]);
         assert_eq!(Scope::Sends.scan_floor(7), 7);
         assert_eq!(
             Scope::Dependencies(3).scan_floor(7),

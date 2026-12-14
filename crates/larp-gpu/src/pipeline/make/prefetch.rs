@@ -23,9 +23,18 @@ struct Plan {
 }
 
 impl Plan {
-    fn parse(text: &str) -> Self {
+    #[cfg(test)]
+    fn parse(text:&str)->Self { Self::read(text,false) }
+    fn read(text: &str, extended: bool) -> Self {
         let mut plan = Self::default();
         for line in text.lines().take(128) {
+            if extended && let Some(id) = line.strip_prefix("exact ") {
+                if id.len()==32 && id.bytes().all(|b| b.is_ascii_hexdigit()) {
+                    plan.exact.insert(id.to_ascii_lowercase());
+                    if plan.exact.len()==MAX_HOT {break;}
+                }
+                continue;
+            }
             let mut fields = line.split_ascii_whitespace();
             let (Some(key), Some(mesh), Some(pixel), None) =
                 (fields.next(), fields.next(), fields.next(), fields.next())
@@ -91,7 +100,7 @@ pub(super) fn load() {
             .filter(|meta| meta.len() <= 16384)
             .and_then(|_| std::fs::read_to_string(&path).ok())
             .unwrap_or_default();
-        let plan = Plan::parse(&text);
+        let plan = Plan::read(&text,std::env::var("LARP_OPT36_PSO").as_deref()==Ok("1"));
         tracing::info!(
             "Opt19 plan hot_keys={} related_budget={} live_budget={}",
             plan.exact.len(),
@@ -220,8 +229,9 @@ pub(crate) fn report(report: u64) {
         &PENDING,
     ]
     .map(|v| v.load(Relaxed));
+    let tag = match crate::cardzones::sample::tag() { "Opt40" => "Opt40", "Opt30" => "Opt30", "Opt25" => "Opt25", _ => "Opt19" };
     tracing::info!(
-        "Opt19 prefetch report={report} hot={hot} related={related} live={live} kept={kept} paused={paused} first_ready={ready} first_pending={pending}"
+        "{tag} prefetch report={report} hot={hot} related={related} live={live} kept={kept} paused={paused} first_ready={ready} first_pending={pending}"
     );
 }
 
@@ -231,6 +241,17 @@ mod tests {
     const KEY: &str = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa";
     const M: &str = "0112233445566778";
     const P: &str = "ba9876543210abcd";
+    #[test]
+    fn opt36_exact_keys_never_expand_into_shader_families(){
+        let id="0123456789abcdef0123456789abcdef";
+        let text=format!("exact {id}\nexact {id} junk\nexact x\nexact {id}4");
+        assert!(Plan::parse(&text).exact.is_empty());
+        let plan=Plan::read(&text,true);
+        assert_eq!(plan.exact.len(),1);
+        assert_eq!(plan.target(id,std::iter::empty()),HOT);
+        assert!(plan.mesh.is_empty() && plan.pixel.is_empty());
+    }
+
     #[test]
     fn opt17_only_trusted_shape_and_stage_pairs() {
         let plan = Plan::parse(&format!(

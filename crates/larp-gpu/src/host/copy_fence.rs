@@ -15,6 +15,17 @@ pub(super) struct CopyFence {
 }
 
 impl CopyFence {
+    /// All pending pieces must have been signalled. A later upload to
+    /// non-reserved storage is irrelevant to unmapping reserved geometry.
+    /// The ordinary list path still orders every upload before execution.
+    pub(super) fn unmap_piece_target(&self, ordered: u64) -> Option<u64> {
+        let pieces = self.pieces.load(Relaxed);
+        (self.pending.load(Relaxed) & PIECES == 0
+            && ordered < pieces
+            && pieces < self.all.load(Relaxed))
+            .then_some(pieces)
+    }
+
     pub(super) fn sent(&self, pieces: bool) {
         let flags = PENDING | if pieces { PIECES } else { 0 };
         let pending = self.pending.load(Relaxed);
@@ -41,8 +52,8 @@ impl CopyFence {
 
     /// An unmap only touches reserved buffers. On COPY, the only uploads
     /// targeting one are streamed pieces. Bypass unrelated trailing uploads
-    /// only once the graphics queue already covers every piece upload. If it
-    /// does not, keep the single global wait rather than add another fence poll.
+    /// only once the graphics queue already covers every piece upload.
+    /// Otherwise the caller must still order at least the piece prefix.
     pub(super) fn unmap_is_covered(&self, ordered: u64) -> bool {
         let pending = self.pending.load(Relaxed);
         pending & PIECES == 0
@@ -54,6 +65,23 @@ impl CopyFence {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn unmap_can_split_only_a_signalled_piece_prefix() {
+        let copy = CopyFence::default();
+        copy.sent(true);
+        assert_eq!(copy.unmap_piece_target(0), None);
+        copy.signal(|_| {});
+        assert_eq!(copy.unmap_piece_target(0), None);
+        copy.sent(false);
+        copy.signal(|_| {});
+        assert_eq!(copy.unmap_piece_target(0), Some(1));
+        assert_eq!(copy.unmap_piece_target(1), None);
+        copy.sent(true);
+        assert_eq!(copy.unmap_piece_target(0), None);
+        copy.signal(|_| {});
+        assert_eq!(copy.unmap_piece_target(0), None);
+    }
 
     #[test]
     fn tile_unmaps_keep_piece_writes_and_omit_unrelated_fence_targets() {
