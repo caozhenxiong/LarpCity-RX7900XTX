@@ -1812,8 +1812,21 @@ pub fn warm_catalog() -> Result<(), String> {
     }
     let finished = FINISHED.load(Ordering::Relaxed);
     let skipped = SKIPPED_BAD.load(Ordering::Relaxed);
-    let failures = SHARED.lock().unwrap_or_else(|e| e.into_inner()).as_ref().map_or(0, |all| {
-        all.values().filter(|p| matches!(p.made.get(), Some(None))).count()
+    // A deliberate omission (including the AMD glass prepass guard) also
+    // sets made to None. Recheck the same policy for these entries only.
+    // Never suppress device removal, worker crashes or warm-bad entries.
+    let caught = GUARD_CAUGHT.load(Ordering::Relaxed);
+    let (omitted, failures) = SHARED.lock().unwrap_or_else(|e| e.into_inner()).as_ref().map_or((0, 0), |all| {
+        let mut omitted = 0usize;
+        let mut failures = 0usize;
+        for p in all.values().filter(|p| matches!(p.made.get(), Some(None))) {
+            if left_out(&p.shaders).is_some() {
+                omitted += 1;
+            } else {
+                failures += 1;
+            }
+        }
+        (omitted, failures)
     });
     let start = Instant::now();
     while super::blobs::queued_writes() > 0 && start.elapsed() < Duration::from_secs(PRELOAD_FLUSH_S) {
@@ -1827,11 +1840,11 @@ pub fn warm_catalog() -> Result<(), String> {
     let (hits, misses) = crate::shader_cache::counts();
     println!(
         "Offline warmup finished={finished} loaded={loaded} already_cached={passed} new={created} \
-         pending_writes={pending} skipped_bad={skipped} failures={failures} shader_hits={hits} \
+         pending_writes={pending} omitted={omitted} skipped_bad={skipped} guard_caught={caught} failures={failures} shader_hits={hits} \
          shader_misses={misses} elapsed={:.2}s",
         began.elapsed().as_secs_f64()
     );
-    if finished == 0 || pending != 0 || skipped != 0 || failures != 0 {
+    if finished == 0 || pending != 0 || skipped != 0 || caught != 0 || failures != 0 {
         return Err("incomplete offline pipeline warmup".into());
     }
     if let Some(count) = super::manifest::flush() {
