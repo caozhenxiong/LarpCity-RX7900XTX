@@ -5,7 +5,14 @@ use super::{Bin, Cast, Module, Op, V, pred};
 use crate::emit;
 use std::cell::Cell;
 
-thread_local! { static ACTIVE: Cell<bool> = const { Cell::new(false) }; }
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Profile {
+    Off,
+    Base,
+    RawAddresses,
+}
+
+thread_local! { static ACTIVE: Cell<Profile> = const { Cell::new(Profile::Off) }; }
 
 /// Included in both disk identities. Never enable for a forced wave32 retry.
 pub fn opt03_device() -> bool {
@@ -28,7 +35,7 @@ fn selected(key: u64) -> bool {
     )
 }
 
-pub(crate) struct Scope(bool);
+pub(crate) struct Scope(Profile);
 impl Drop for Scope {
     fn drop(&mut self) {
         ACTIVE.set(self.0);
@@ -36,11 +43,25 @@ impl Drop for Scope {
 }
 
 pub(crate) fn enter(c: &crate::Container<'_>) -> Scope {
-    Scope(ACTIVE.replace(opt03_device() && selected(emit::by_hash::hash(c))))
+    let profile = if opt03_device() {
+        let key = emit::by_hash::hash(c);
+        if super::opt09::selected(key)
+            && c.part(crate::FourCC::DXIL).is_some_and(|part| super::opt09::compute_header(part.data))
+        {
+            Profile::RawAddresses
+        } else if selected(key) {
+            Profile::Base
+        } else {
+            Profile::Off
+        }
+    } else {
+        Profile::Off
+    };
+    Scope(ACTIVE.replace(profile))
 }
 
 pub(crate) fn enabled() -> bool {
-    ACTIVE.get()
+    ACTIVE.get() != Profile::Off
 }
 
 impl Module {
@@ -172,7 +193,8 @@ impl Module {
                 }
             }
         }
-        if fixed + products != 0 {
+        let raw_addresses = if ACTIVE.get() == Profile::RawAddresses { self.opt09_raw_addresses() } else { 0 };
+        if fixed + products + raw_addresses != 0 {
             self.optimise(passes);
         }
     }
@@ -257,10 +279,10 @@ mod tests {
         assert!(!selected(0x191ecaed66eea3b1));
         assert!(!enabled());
         {
-            let _a = Scope(ACTIVE.replace(true));
+            let _a = Scope(ACTIVE.replace(Profile::RawAddresses));
             assert!(!std::thread::spawn(enabled).join().unwrap());
             {
-                let _b = Scope(ACTIVE.replace(false));
+                let _b = Scope(ACTIVE.replace(Profile::Off));
                 assert!(!enabled());
             }
             assert!(enabled());
