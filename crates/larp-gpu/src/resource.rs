@@ -4348,3 +4348,56 @@ mod resource_desc1_tests {
         }
     }
 }
+
+/// Record against the actual native adapter, without submitting a frame.
+/// Reuse one descriptor slot for two textures; a pointer-only cache fails here.
+#[cfg(test)]
+#[test]
+#[ignore = "run alone with D3D12, LARP_CARD_TIMES=opt19 and LARP_OPT19_TARGETS=1"]
+fn opt19_rebound_views_on_real_lists() {
+    use crate::cardzones::sample::observe::opt19_target_counts;
+    use std::ptr::null;
+    larp_core::logging::init();
+    let host = crate::host::host().unwrap();
+    let first = host.new_list().unwrap();
+    let other = host.new_list().unwrap();
+    let heap = HeapProperties { kind: 1, cpu_pages: 0, pool: 0, creation_nodes: 1, visible_nodes: 1 };
+    let desc = ResourceDesc {
+        dimension: 3, alignment: 0, width: 256, height: 256, depth_or_array_size: 1,
+        mip_levels: 2, format: 28, sample_count: 1, sample_quality: 0, layout: 0, flags: 1,
+    };
+    let texture = || {
+        let mut out = null();
+        assert_eq!(create_committed(null(), &heap, 0, &desc, 4, null(), &RESOURCE_IIDS[0], &mut out), S_OK);
+        assert!(host_resource(out).is_some());
+        out
+    };
+    let (a, b) = (texture(), texture());
+    let mut slot = [0u32; 28];
+    let handle = slot.as_mut_ptr() as u64;
+    let view = |resource, mip| crate::descriptor::create_rtv(null(), resource, &[28, 4, mip, 0, 0, 0], handle);
+    let mut state = Box::<crate::draw::State>::default();
+    assert_eq!(opt19_target_counts(), [0, 0]);
+    view(a, 0);
+    state.set_targets(&first, &[handle], 0);
+    state.set_targets(&first, &[handle], 0);
+    assert_eq!(opt19_target_counts(), [1, 1]);
+    view(a, 1);
+    state.set_targets(&first, &[handle], 0);
+    view(b, 1);
+    state.set_targets(&first, &[handle], 0);
+    assert_eq!(opt19_target_counts(), [3, 1]);
+    state.set_targets(&other, &[handle], 0);
+    state.set_targets(&other, &[handle], 0);
+    assert_eq!(opt19_target_counts(), [4, 2]);
+    state.reset(null());
+    state.set_targets(&other, &[handle], 0);
+    assert_eq!(opt19_target_counts(), [5, 2]);
+    drop(state);
+    first.close();
+    first.release();
+    other.close();
+    other.release();
+    resource_release(a);
+    resource_release(b);
+}

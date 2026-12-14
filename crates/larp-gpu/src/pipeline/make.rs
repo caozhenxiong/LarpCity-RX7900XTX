@@ -37,6 +37,8 @@ use std::sync::atomic::{AtomicBool, AtomicU8, AtomicU32, AtomicU64, AtomicUsize,
 use std::sync::{Arc, Condvar, Mutex, OnceLock};
 use std::time::{Duration, Instant};
 
+pub(crate) mod prefetch;
+
 use super::Shader;
 use super::host::{GraphicsState, HostPipeline};
 
@@ -58,6 +60,8 @@ pub(crate) struct Pending {
     /// ([`Pending::make`]): the title's creation of it queues it no more
     /// ([`queue`]), the first draw or dispatch with it does.
     warmed: AtomicBool,
+    /// Resident hint only. No effect on the PSO identity or first-draw state.
+    prefetch: AtomicU8,
     /// Created by the title during its world's load (after the menu's hold,
     /// before the render phases): made and kept, since the world draws it
     /// within seconds ([`created`]).
@@ -103,6 +107,7 @@ impl Pending {
             key,
             asked: AtomicU64::new(u64::MAX),
             warmed: AtomicBool::new(false),
+            prefetch: AtomicU8::new(0),
             world: AtomicBool::new(false),
             #[cfg(feature = "diagnostics")]
             dropped: Mutex::new(None),
@@ -124,6 +129,7 @@ impl Pending {
             key: quad_key(&base.key),
             asked: AtomicU64::new(u64::MAX),
             warmed: AtomicBool::new(false),
+            prefetch: AtomicU8::new(0),
             world: AtomicBool::new(false),
             #[cfg(feature = "diagnostics")]
             dropped: Mutex::new(None),
@@ -213,7 +219,8 @@ impl Pending {
         // commit guard as the drawn ones and the quad mask variants.
         let world = !compute && kept_under_commit_guard(self.world.load(Ordering::Relaxed), commit_low);
         let always_keep = (compute && !defer_compute) || keep_graphics_pipelines();
-        let guarded = keep_drawn || keep_quad || world;
+        let hinted = prefetch::admitted(self);
+        let guarded = keep_drawn || keep_quad || world || hinted;
         let keep_resident = always_keep || kept_under_commit_guard(guarded, commit_low);
         let warming = self.needs_blob_only(keep_resident);
         // A pipeline made only for its blob, whose blob the warm manifest
@@ -277,6 +284,9 @@ impl Pending {
             || (made.is_some()
                 && retain_built_graphics(guarded, &GUARDED_BUILDS, &DRAWN_COMMIT_LOW, refresh_drawn_commit_guard));
         if made.is_none() || !self.release_if_unasked(keep_finished) {
+            if hinted && keep_finished && made.is_some() {
+                prefetch::kept(self);
+            }
             if world && keep_finished && made.is_some() {
                 WORLD_LOAD_KEPT.fetch_add(1, Ordering::Relaxed);
             }
@@ -978,6 +988,7 @@ pub(crate) fn ready(p: &Arc<Pending>) -> Option<&HostPipeline> {
     if p.asked.load(Ordering::Relaxed) == u64::MAX
         && p.asked.compare_exchange(u64::MAX, frame, Ordering::Relaxed, Ordering::Relaxed).is_ok()
     {
+        prefetch::first_ask(p);
         if let Some(base) = &p.base {
             // The next start makes the variant with its pipeline ([`listed`]).
             super::created::note_quad(&base.key);
@@ -1639,11 +1650,16 @@ fn queue(p: &Arc<Pending>) {
     // One made and released already has its blob: its first draw makes it,
     // unless the title created it during its world's load: a blob on disk
     // is not a live pipeline, so that one is made and kept now.
-    if queue_skips_warmed(p.warmed.load(Ordering::Relaxed), p.world.load(Ordering::Relaxed)) {
+    let hint = p.prefetch.load(Ordering::Relaxed);
+    let live = hint != 0 && !DRAWN_COMMIT_LOW.load(Ordering::Relaxed);
+    if queue_skips_warmed(p.warmed.load(Ordering::Relaxed), p.world.load(Ordering::Relaxed) || live) {
         return;
     }
     if super::skipped_shader(&p.shaders).is_none() && !p.shaders.is_empty() {
-        start(p, QUEUED);
+        // Only prioritize trace-confirmed stalls during the menu hold.
+        // REQUESTED is a queue priority. The first real draw still sets asked.
+        let priority = if hint == prefetch::HOT && holding_input() { REQUESTED } else { QUEUED };
+        start(p, priority);
     }
 }
 
@@ -1678,6 +1694,7 @@ pub(crate) fn created(p: Pending) -> Arc<Pending> {
     {
         p.world.store(true, Ordering::Relaxed);
     }
+    prefetch::created(&p);
     queue(&p);
     // `LARP_QUAD_PREWARM`: a creation before the render phases (the menu's
     // set, the world's load) has its quad mask variant queued with it, so
@@ -1873,6 +1890,7 @@ fn listed() {
         // Before any listed pipeline is queued: those it names are then
         // passed over undescribed (`Pending::make`).
         super::manifest::load();
+        prefetch::load();
         let with_variant = super::created::quads();
         let [mut queued, mut variants] = [0u64; 2];
         // What is read here is also what the first save of the list needs
@@ -1880,6 +1898,7 @@ fn listed() {
         // does not read and key them again; only when both read whole.
         let read = super::blobs::dir().map(|dir| super::created::read_listed(dir, |pending| {
             let p = shared(pending);
+            prefetch::listed(&p);
             queue(&p);
             queued += 1;
             // `LARP_QUAD_PREWARM=1`: also every pipeline that can take the
@@ -2114,6 +2133,7 @@ fn progress() {
                         worker_priority_boosts = BOOSTS.load(Ordering::Relaxed),
                         "pipelines: every queued one is made, the title gets its input"
                     );
+                    prefetch::report(0);
                     if quad_prewarm() {
                         tracing::info!(
                             quad_variants_at_creation = QUAD_AT_CREATION.load(Ordering::Relaxed),

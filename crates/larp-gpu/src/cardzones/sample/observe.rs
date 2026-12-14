@@ -35,6 +35,15 @@ static SERIES: AtomicU64 = AtomicU64::new(0);
 static GLOBALS: [AtomicU64; 2] = [const { AtomicU64::new(0) }; 2];
 static EARLY: [AtomicU64; 5] = [const { AtomicU64::new(0) }; 5];
 
+static TARGETS: [AtomicU64; 2] = [const { AtomicU64::new(0) }; 2];
+
+#[inline]
+pub(crate) fn targets_bound(saved: bool) {
+    if super::queue_tag() == Some("Opt19") {
+        TARGETS[usize::from(saved)].fetch_add(1, Relaxed);
+    }
+}
+
 static SCOPES: [AtomicU64; 3] = [const { AtomicU64::new(0) }; 3];
 
 #[inline]
@@ -135,6 +144,16 @@ pub(super) fn report(draws: f64, frames: f64, transition: bool) {
     let [tiles, scoped, covered] = SCOPES.each_ref().map(|v| v.swap(0, Relaxed));
     if super::stream_enabled() {
         crate::cardzones::latency::report(report);
+        if tag == "Opt19" {
+            crate::pipeline::prefetch_report(report);
+            let [bound, reused] = TARGETS.each_ref().map(|v| v.swap(0, Relaxed));
+            let [alloc, spare, allocated, recycled] = crate::cardzones::latency::take_spill();
+            tracing::info!(
+                "Opt19 render report={report} frames={frames:.0} draws={draws:.0} sampling={sampling} transition={transition} \
+                 om_bound={bound} om_saved={reused} scratch_new={alloc} scratch_reused={spare} \
+                 scratch_new_bytes={allocated} scratch_reused_bytes={recycled}"
+            );
+        }
     }
     for (queue, s) in STATS.iter().enumerate() {
         let batches = s.batches.swap(0, Relaxed);
@@ -157,4 +176,9 @@ pub(super) fn report(draws: f64, frames: f64, transition: bool) {
              host_tile_same={tiles} host_tile_scoped={scoped} host_async_covered={covered}"
         );
     }
+}
+
+#[cfg(test)]
+pub(crate) fn opt19_target_counts() -> [u64; 2] {
+    TARGETS.each_ref().map(|v| v.load(Relaxed))
 }

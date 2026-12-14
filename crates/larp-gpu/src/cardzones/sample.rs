@@ -8,6 +8,7 @@ const EARLY: u8 = 10;
 const LATEST: u8 = 14;
 const SAMPLE: u8 = 4;
 const OPT06: (u8, u8) = (16, 32);
+const OPT19: (u8, u8) = (12, 24);
 const MAX_REPORTS: u8 = 8;
 const STREAK: u8 = 3;
 
@@ -25,7 +26,7 @@ pub(crate) fn opt07() -> bool {
 
 #[inline]
 pub(super) fn stream_enabled() -> bool {
-    matches!(queue_tag(), Some("Opt13" | "Opt16"))
+    matches!(queue_tag(), Some("Opt13" | "Opt16" | "Opt19"))
 }
 
 fn queue_tag() -> Option<&'static str> {
@@ -37,6 +38,7 @@ fn queue_tag() -> Option<&'static str> {
             "opt10" => Some("Opt10"),
             "opt13" => Some("Opt13"),
             "opt16" => Some("Opt16"),
+            "opt19" => Some("Opt19"),
             _ => None,
         }
     })
@@ -46,7 +48,7 @@ pub(super) use capture::{allocation_failed, extra_pages};
 
 #[inline(always)]
 pub(crate) fn paged() -> bool {
-    mode() == Some(OPT06)
+    matches!(mode(), Some(OPT06 | OPT19))
 }
 
 pub(crate) fn tag() -> &'static str {
@@ -62,7 +64,9 @@ static ACTIVE: AtomicBool = AtomicBool::new(false);
 
 fn schedule(value: &str) -> Option<(u8, u8)> {
     let v = value.trim();
-    if v.eq_ignore_ascii_case("opt06")
+    if v.eq_ignore_ascii_case("opt19") {
+        Some(OPT19)
+    } else if v.eq_ignore_ascii_case("opt06")
         || v.eq_ignore_ascii_case("opt07")
         || v.eq_ignore_ascii_case("opt10")
         || v.eq_ignore_ascii_case("opt13")
@@ -153,13 +157,14 @@ impl Run {
         }
         let n = draws.round_ties_even();
         let heavy = n.is_finite() && n >= 9_000.0;
-        let adaptive = (early, latest) == OPT06;
+        let adaptive = matches!((early, latest), OPT06 | OPT19);
+        let streak = if (early, latest) == OPT19 { 2 } else { STREAK };
         if !self.started {
             self.streak = if heavy { self.streak + 1 } else { 0 };
             if n.is_finite() && n >= 5_000.0 {
                 self.light += 1;
                 let ready = if adaptive {
-                    self.streak >= STREAK
+                    self.streak >= streak
                 } else {
                     heavy
                 };
@@ -335,6 +340,21 @@ mod tests {
     }
 
     #[test]
+    fn opt19_starts_earlier_but_still_requires_two_busy_reports() {
+        let mut run = Run::default();
+        let mode = schedule("opt19").unwrap();
+        for _ in 0..11 {
+            assert_eq!(run.step(7_000., mode), Step::Idle);
+        }
+        assert_eq!(run.step(9_500., mode), Step::Idle);
+        assert_eq!(run.step(9_300., mode), Step::Begin);
+        for _ in 0..3 {
+            assert_eq!(run.step(9_200., mode), Step::Read);
+        }
+        assert_eq!(run.step(9_200., mode), Step::Finish);
+    }
+
+    #[test]
     fn bounded_if_scene_changes() {
         let mut run = Run::default();
         for _ in 0..OPT06.0 {
@@ -350,7 +370,7 @@ mod tests {
 
     #[test]
     fn no_menu_trigger_and_no_indefinite_wait_for_busy_scenes() {
-        for key in ["opt04", "opt05", "opt06", "opt07", "opt10", "opt13", "opt16"] {
+        for key in ["opt04", "opt05", "opt06", "opt07", "opt10", "opt13", "opt16", "opt19"] {
             let mode = schedule(key).unwrap();
             let mut run = Run::default();
             for _ in 0..100 {

@@ -12686,6 +12686,10 @@ impl HostList {
         self.pass_state.load(Ordering::Relaxed) && self.pass_state.swap(false, Ordering::Relaxed)
     }
 
+    pub(crate) fn has_pass_state(&self) -> bool {
+        self.pass_state.load(Ordering::Relaxed)
+    }
+
     /// At submission: the list that runs just before this one with the
     /// fills done on the card ([`fill_late`]), if it has any. What it
     /// reads goes into `noted`.

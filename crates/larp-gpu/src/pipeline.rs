@@ -963,6 +963,7 @@ mod created;
 pub(crate) mod host;
 mod known;
 mod make;
+pub(crate) use make::prefetch::report as prefetch_report;
 mod manifest;
 pub(crate) mod samplers;
 

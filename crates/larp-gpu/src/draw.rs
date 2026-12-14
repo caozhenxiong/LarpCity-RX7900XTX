@@ -401,6 +401,8 @@ pub(crate) struct State {
     /// descriptors since.
     target_views: Vec<crate::descriptor::RtvRecord>,
     depth_view: Option<crate::descriptor::RtvRecord>,
+    /// The native output-merger binding for `target_views` and `depth_view`.
+    bound_targets: Option<BoundTargets>,
     viewports: Vec<D3D12_VIEWPORT>,
     scissors: Vec<RECT>,
     /// Reused output for the HUD's projected scissors; avoids one Vec allocation per draw.
@@ -777,7 +779,80 @@ struct Scratch {
     constants: Vec<u32>,
     /// [`State::set_targets`]: the host's render target views.
     rtvs: Vec<D3D12_CPU_DESCRIPTOR_HANDLE>,
+    target_records: Vec<crate::descriptor::RtvRecord>,
     tables: TableScratch,
+}
+
+const MAX_BOUND_COLOR_TARGETS: usize = 8;
+
+#[derive(Default)]
+struct BoundTargets {
+    list: u64,
+    // Retain only the latest binding, so COM identities cannot be reused.
+    color: [Option<ID3D12Resource>; MAX_BOUND_COLOR_TARGETS],
+    depth: Option<ID3D12Resource>,
+}
+
+fn opt19_targets() -> bool {
+    static ENABLED: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ENABLED.get_or_init(|| {
+        let on = std::env::var("LARP_OPT19_TARGETS").is_ok_and(|v| v.trim() == "1");
+        tracing::info!(on, "perf: duplicate native target bindings (LARP_OPT19_TARGETS)");
+        on
+    })
+}
+
+fn same_target_state<T: Eq>(bound_list: u64, current_list: u64, foreign: bool, before: T, after: T) -> bool {
+    bound_list == current_list && !foreign && before == after
+}
+
+fn same_native_target(bound: Option<usize>, current: Option<usize>) -> bool {
+    bound.is_some() && bound == current
+}
+
+impl BoundTargets {
+    fn matches_resources(&self, color: &[crate::descriptor::RtvRecord], depth: Option<crate::descriptor::RtvRecord>) -> bool {
+        let same = |record: crate::descriptor::RtvRecord, bound: Option<&ID3D12Resource>| {
+            same_native_target(
+                bound.map(|resource| resource.as_raw() as usize),
+                crate::resource::host_resource(record.resource).map(|resource| resource.as_raw() as usize),
+            )
+        };
+        color.len() <= self.color.len()
+            && color.iter().zip(&self.color).all(|(&record, bound)| same(record, bound.as_ref()))
+            && match depth {
+                Some(record) => same(record, self.depth.as_ref()),
+                None => self.depth.is_none(),
+            }
+    }
+}
+
+#[cfg(test)]
+#[test]
+fn opt19_target_reuse_requires_same_list_records_and_live_native_objects() {
+    let record = |mip| {
+        let mut slot = [0u32; 28];
+        let descriptor = [28, 4, mip, 0, 0, 0];
+        let handle = slot.as_mut_ptr() as u64;
+        crate::descriptor::create_rtv(std::ptr::null(), std::ptr::null(), &descriptor, handle);
+        crate::descriptor::rtv_record(handle).unwrap()
+    };
+    let a = [record(0), record(1)];
+    let same = [record(0), record(1)];
+    let reversed = [record(1), record(0)];
+    let old = (a.as_slice(), Some(record(2)));
+    let new = (same.as_slice(), Some(record(2)));
+    assert!(same_target_state(4, 4, false, old, new));
+    assert!(!same_target_state(4, 5, false, old, new));
+    assert!(!same_target_state(4, 4, true, old, new));
+    assert!(!same_target_state(4, 4, false, old, (reversed.as_slice(), new.1)));
+    assert!(!same_target_state(4, 4, false, old, (new.0, Some(record(3)))));
+    assert!(!same_target_state(4, 4, false, old, (new.0, None)));
+    assert!(same[0].explicitly_described());
+    assert!(same_native_target(Some(10), Some(10)));
+    assert!(!same_native_target(Some(10), Some(11)));
+    assert!(!same_native_target(Some(10), None));
+    assert!(!same_native_target(None, None));
 }
 
 /// Temporary lists, placements and entry selections for [`State::table_lists`].
@@ -792,13 +867,14 @@ struct TableScratch {
 impl Scratch {
     fn clear(&mut self) {
         use crate::host::Reuse;
-        let Scratch { values, made, addresses, constants, rtvs, tables } = self;
+        let Scratch { values, made, addresses, constants, rtvs, target_records, tables } = self;
         let TableScratch { words, starts, selected, viewed } = tables;
         values.reuse();
         made.reuse();
         addresses.reuse();
         constants.reuse();
         rtvs.reuse();
+        target_records.reuse();
         words.reuse();
         starts.reuse();
         selected.reuse();
@@ -2748,6 +2824,7 @@ impl State {
             targets_set,
             target_views,
             depth_view,
+            bound_targets,
             viewports,
             scissors,
             hud_scissors,
@@ -2810,6 +2887,7 @@ impl State {
         *targets_set = false;
         target_views.reuse();
         *depth_view = None;
+        *bound_targets = None;
         viewports.reuse();
         scissors.reuse();
         hud_scissors.reuse();
@@ -3132,20 +3210,47 @@ impl State {
         self.target_handles.extend_from_slice(handles);
         self.depth_handle = depth;
         self.targets_set = true;
-        self.target_views.clear();
+        let mut records = std::mem::take(&mut self.scratch.target_records);
+        records.clear();
         for &h in handles {
             match crate::descriptor::rtv_record(h) {
-                Some(record) => self.target_views.push(record),
+                Some(record) => records.push(record),
                 None => once!(
                     handle = format_args!("{h:#x}"),
                     "render target: no recorded view"
                 ),
             }
         }
-        self.depth_view = crate::descriptor::dsv_record(depth);
-        if self.depth_view.is_some_and(|record| crate::resource::depth_and_unordered(record.resource)) {
+        let depth_view = crate::descriptor::dsv_record(depth);
+        if depth_view.is_some_and(|record| crate::resource::depth_and_unordered(record.resource)) {
             crate::resource::DEPTH_UNORDERED[1].fetch_add(1, Ordering::Relaxed);
         }
+        let enabled = opt19_targets();
+        let reused = enabled && self.bound_targets.as_ref().is_some_and(|bound| {
+            same_target_state(
+                bound.list, list.id(), list.has_pass_state(),
+                (self.target_views.as_slice(), self.depth_view), (records.as_slice(), depth_view),
+            ) && bound.matches_resources(&records, depth_view)
+        });
+        crate::cardzones::sample::observe::targets_bound(reused);
+        if reused {
+            self.targets_noted = None;
+            #[cfg(feature = "diagnostics")]
+            {
+                CELLS_READ.with(|c| c.set((0, 0, 0)));
+                for &target in &self.targets {
+                    crate::capture::note_target(target as This);
+                }
+                if self.depth != 0 {
+                    crate::capture::note_target(self.depth as This);
+                }
+            }
+            self.scratch.target_records = records;
+            return;
+        }
+        self.depth_view = depth_view;
+        std::mem::swap(&mut self.target_views, &mut records);
+        self.scratch.target_records = records;
         self.targets_viewed(list);
     }
 
@@ -3159,10 +3264,16 @@ impl State {
         CELLS_READ.with(|c| c.set((0, 0, 0)));
         self.targets_noted = None;
         self.targets.clear();
+        // Implicit formats or unresolved views retain the normal rebuild path.
+        let mut bound = (opt19_targets() && self.target_views.len() <= MAX_BOUND_COLOR_TARGETS
+            && self.target_views.iter().all(|record| record.explicitly_described())
+            && self.depth_view.is_none_or(|record| record.explicitly_described()))
+            .then(|| BoundTargets { list: list.id(), ..Default::default() });
         let mut rtvs = std::mem::take(&mut self.scratch.rtvs);
         rtvs.clear();
         for record in &self.target_views {
             let Some(texture) = crate::resource::host_resource(record.resource) else {
+                bound = None;
                 // A typed null view (or a target without a host copy) still
                 // takes its slot: left out, the next live target would move
                 // into it and the pixel shader's outputs reach the wrong
@@ -3180,16 +3291,25 @@ impl State {
             self.targets.push(record.resource as usize);
             #[cfg(feature = "diagnostics")]
             crate::capture::note_target(record.resource);
+            if let Some(bound) = &mut bound {
+                bound.color[rtvs.len()] = Some(texture.clone());
+            }
             rtvs.push(host.rtv(rtvs.len() as u32, Some(texture), record.desc().as_ref()));
         }
         self.depth = 0;
         self.depth_state = DEPTH_WRITE;
         let dsv = self.depth_view.and_then(|record| {
-            let texture = crate::resource::host_resource(record.resource)?;
+            let Some(texture) = crate::resource::host_resource(record.resource) else {
+                bound = None;
+                return None;
+            };
             self.depth = record.resource as usize;
             self.depth_state = depth_state(texture, record.depth_desc().as_ref());
             #[cfg(feature = "diagnostics")]
             crate::capture::note_target(record.resource);
+            if let Some(bound) = &mut bound {
+                bound.depth = Some(texture.clone());
+            }
             Some(host.dsv(texture, record.depth_desc().as_ref()))
         });
         self.targets_key = self.targets.iter().fold(self.depth as u64, |key, &t| key.rotate_left(17) ^ t as u64) << 2 | 2;
@@ -3202,6 +3322,7 @@ impl State {
                 dsv.as_ref().map(std::ptr::from_ref),
             )
         };
+        self.bound_targets = bound;
         self.scratch.rtvs = rtvs;
     }
 
@@ -3345,6 +3466,7 @@ impl State {
         if self.targets_set {
             self.targets_viewed(list);
         } else {
+            self.bound_targets = None;
             // The title set none: none of ours stays set (the depth target
             // of the pass that draws a twin into its depth plane).
             // SAFETY: an open list.

@@ -17,6 +17,21 @@ static WORK_US: AtomicU64 = AtomicU64::new(0);
 static QUEUE_US: AtomicU64 = AtomicU64::new(0);
 static THROTTLED: AtomicU64 = AtomicU64::new(0);
 static SAVED: AtomicU64 = AtomicU64::new(0);
+static SPILL: [AtomicU64; 4] = [const { AtomicU64::new(0) }; 4];
+
+/// Counts successful scratch checkouts and their capacity, per report.
+pub fn spill_read(bytes: u64, reused: bool) {
+    if enabled() {
+        let slot = usize::from(reused);
+        SPILL[slot].fetch_add(1, Relaxed);
+        SPILL[slot + 2].fetch_add(bytes, Relaxed);
+    }
+}
+
+pub(super) fn take_spill() -> [u64; 4] {
+    SPILL.each_ref().map(|v| v.swap(0, Relaxed))
+}
+
 static LONG: AtomicU64 = AtomicU64::new(0);
 static TOTAL: [AtomicU64; 3] = [const { AtomicU64::new(0) }; 3];
 

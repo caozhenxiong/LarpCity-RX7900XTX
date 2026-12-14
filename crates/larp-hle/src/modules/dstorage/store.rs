@@ -73,6 +73,15 @@ const SCRATCH_RETAIN_CAP: usize = 8 << 20;
 // Keep the common buffers warm, even if a rare larger request intervenes.
 const COMPACT_CAP: usize = (1 << 20) + 4096;
 const COMPACT_QUEUE: u64 = 32 << 20;
+// Pressure reports show repeated 2 MiB payloads plus their record headers.
+// Keep one shared spare for such reads, instead of a larger spare per worker.
+const SPILL_CAP: usize = (2 << 20) + 4096;
+static SPILL: Mutex<Option<Vec<u8>>> = Mutex::new(None);
+
+fn spill_enabled() -> bool {
+    static ENABLED: OnceLock<bool> = OnceLock::new();
+    *ENABLED.get_or_init(|| std::env::var_os("LARP_OPT18_SCRATCH").is_some_and(|v| v == "1"))
+}
 
 fn scratch_cap(pressure: bool) -> usize {
     if pressure { COMPACT_CAP } else { SCRATCH_RETAIN_CAP }
@@ -81,6 +90,47 @@ fn scratch_cap(pressure: bool) -> usize {
 fn optional_write_fits(pending: u64, bytes: u64, pressure: bool) -> bool {
     let limit = if pressure { COMPACT_QUEUE } else { QUEUE_BYTES };
     pending.checked_add(bytes).is_some_and(|total| total <= limit)
+}
+
+fn take_spill(slot: &Mutex<Option<Vec<u8>>>, need: usize) -> Option<Vec<u8>> {
+    let mut slot = slot.try_lock().ok()?;
+    if slot.as_ref()?.capacity() < need {
+        return None;
+    }
+    slot.take()
+}
+
+/// Keep the largest useful spare, returning whichever allocation is retired.
+/// The caller drops it outside the lock. Workers never wait on the spare.
+fn return_spill(slot: &Mutex<Option<Vec<u8>>>, buf: Vec<u8>) -> Option<Vec<u8>> {
+    if !(COMPACT_CAP + 1..=SPILL_CAP).contains(&buf.capacity()) {
+        return Some(buf);
+    }
+    let Ok(mut slot) = slot.try_lock() else { return Some(buf) };
+    if slot.as_ref().is_some_and(|old| old.capacity() >= buf.capacity()) {
+        return Some(buf);
+    }
+    slot.replace(buf)
+}
+
+fn spill_read(need: usize) -> Vec<u8> {
+    let spare = take_spill(&SPILL, need);
+    let reused = spare.is_some();
+    let mut buf = spare.unwrap_or_else(|| Vec::with_capacity(need.next_multiple_of(4096)));
+    larp_gpu::cardzones::latency::spill_read(buf.capacity() as u64, reused);
+    buf.resize(need, 0);
+    buf
+}
+
+fn retire_reader_scratch(buf: Vec<u8>) {
+    let discarded = if buf.capacity() <= SPILL_CAP && spill_enabled() {
+        return_spill(&SPILL, buf)
+    } else {
+        Some(buf)
+    };
+    if let Some(discarded) = discarded {
+        larp_gpu::cardzones::latency::released(discarded.capacity() as u64);
+    }
 }
 /// Payloads up to this size are merged with their record header into one write.
 const WRITE_MERGE_MAX: usize = 16 << 10;
@@ -698,10 +748,12 @@ impl Reader {
         // common case in small page multiples: Vec::resize alone can double
         // an almost large enough allocation for a handful of path bytes.
         if self.scratch.capacity() > cap && need > cap {
-            larp_gpu::cardzones::latency::released(self.scratch.capacity() as u64);
-            self.scratch = Vec::new();
+            retire_reader_scratch(std::mem::take(&mut self.scratch));
         }
         if need > cap {
+            if cap == COMPACT_CAP && need <= SPILL_CAP && spill_enabled() {
+                return spill_read(need);
+            }
             return vec![0; need];
         }
         let mut buf = std::mem::take(&mut self.scratch);
@@ -717,7 +769,7 @@ impl Reader {
     fn return_scratch(&mut self, buf: Vec<u8>) {
         let limit = scratch_cap(larp_gpu::stream_pressure());
         if buf.capacity() > limit {
-            larp_gpu::cardzones::latency::released(buf.capacity() as u64);
+            retire_reader_scratch(buf);
         } else if buf.capacity() > self.scratch.capacity() {
             self.scratch = buf;
         }
@@ -1125,6 +1177,55 @@ mod tests {
         let one_off = r.take_record(COMPACT_CAP + 1, COMPACT_CAP);
         assert_eq!(one_off.len(), COMPACT_CAP + 1);
         assert_eq!(r.scratch.capacity(), 0);
+    }
+
+    #[test]
+    fn opt18_shares_only_one_bounded_spill_and_never_waits_for_it() {
+        let slot = Mutex::new(None);
+        let mut largest = vec![0; SPILL_CAP];
+        largest[0..5].copy_from_slice(b"valid");
+        let address = largest.as_ptr();
+        assert!(return_spill(&slot, largest).is_none());
+        assert!(return_spill(&slot, Vec::with_capacity(COMPACT_CAP)).is_some());
+        assert!(return_spill(&slot, Vec::with_capacity(SPILL_CAP + 1)).is_some());
+        assert!(take_spill(&slot, SPILL_CAP + 1).is_none());
+
+        let occupied = slot.lock().unwrap();
+        assert!(take_spill(&slot, SPILL_CAP).is_none());
+        assert!(return_spill(&slot, Vec::with_capacity(SPILL_CAP)).is_some());
+        drop(occupied);
+
+        let read = take_spill(&slot, SPILL_CAP).unwrap();
+        assert_eq!(read.as_ptr(), address);
+        assert_eq!(&read[..5], b"valid");
+        assert!(take_spill(&slot, SPILL_CAP).is_none());
+        assert!(return_spill(&slot, read).is_none());
+
+        let smaller = Vec::with_capacity(COMPACT_CAP + 4096);
+        assert_eq!(return_spill(&slot, smaller).unwrap().capacity(), COMPACT_CAP + 4096);
+        let read = take_spill(&slot, SPILL_CAP).unwrap();
+        assert_eq!(read.as_ptr(), address);
+    }
+
+    #[test]
+    fn opt18_parallel_reads_own_separate_records() {
+        let slot = Mutex::new(Some(vec![0; SPILL_CAP]));
+        let barrier = std::sync::Barrier::new(4);
+        std::thread::scope(|scope| {
+            for byte in 1..=4 {
+                let slot = &slot;
+                let barrier = &barrier;
+                scope.spawn(move || {
+                    let mut record = take_spill(slot, SPILL_CAP).unwrap_or_else(|| vec![0; SPILL_CAP]);
+                    record[0] = byte;
+                    barrier.wait(); // Every worker is still holding its record.
+                    assert_eq!(record[0], byte);
+                    let _ = return_spill(slot, record);
+                });
+            }
+        });
+        assert!(take_spill(&slot, SPILL_CAP).is_some());
+        assert!(take_spill(&slot, SPILL_CAP).is_none());
     }
 
     #[test]
