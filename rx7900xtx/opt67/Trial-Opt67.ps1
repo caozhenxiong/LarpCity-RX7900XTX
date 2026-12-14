@@ -47,7 +47,7 @@ function Get-Trial67Inputs([string]$Root) {
     $history = @(foreach ($file in 'created-pipelines.bin','created-shaders.bin','drawn-pipelines.txt','quad-pipelines.txt') {
         $file + '=' + (Get-Trial67Hash (Join-Path $pipes $file))
     })
-    $controls = @(foreach ($file in 'checks\manifest.csv','opt67.ini','user.env','options.ini') {
+    $controls = @(foreach ($file in 'checks\manifest.csv','opt67.ini','opt69.ini','user.env','options.ini') {
         $path = Join-Path $Root $file
         if (Test-Path -LiteralPath $path) { $file + '=' + (Get-Trial67Hash $path) }
     })
@@ -70,7 +70,7 @@ function Get-Trial67Inputs([string]$Root) {
 function Read-Trial67Freeze([string]$Root) {
     $marker = Join-Path $Root 'checks\opt67-frozen.json'
     if (!(Test-Path -LiteralPath $marker -PathType Leaf)) {
-        throw 'No frozen trial. Run Play-Opt67.cmd -FreezeHints once before starting the series.'
+        throw 'No frozen trial. Run this package with -FreezeHints once before starting the series.'
     }
     $null = Get-Trial67Hash $marker
     $saved = [IO.File]::ReadAllText($marker) | ConvertFrom-Json

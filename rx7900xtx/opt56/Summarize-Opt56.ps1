@@ -9,7 +9,7 @@ $ErrorActionPreference = 'Stop'
 if ($Recover) {
     if (Get-Process -Name larp,larp-base -ErrorAction SilentlyContinue) { throw 'Stop the title before recovery.' }
     $logs = Join-Path (Split-Path -Parent $PSScriptRoot) 'logs'
-    $edition = if (Test-Path -LiteralPath (Join-Path $PSScriptRoot 'report67.py')) { 'Opt67' } elseif (Test-Path -LiteralPath (Join-Path $PSScriptRoot 'report60.py')) { 'Opt60' } else { 'Opt56' }
+    $edition = if (Test-Path -LiteralPath (Join-Path $PSScriptRoot 'report69.py')) { 'Opt69' } elseif (Test-Path -LiteralPath (Join-Path $PSScriptRoot 'report67.py')) { 'Opt67' } elseif (Test-Path -LiteralPath (Join-Path $PSScriptRoot 'report60.py')) { 'Opt60' } else { 'Opt56' }
     $latest = Get-ChildItem -LiteralPath $logs -Filter "play-$edition*.log" -File |
         Where-Object { $_.Name -notmatch '-recovered-' } | Sort-Object LastWriteTime -Descending | Select-Object -First 1
     if (!$latest) { throw 'No session log.' }
@@ -23,7 +23,7 @@ if ($Recover) {
     }
 }
 $meta = Get-Content -LiteralPath "$Stem.run.txt" -Raw | ConvertFrom-StringData
-$diag = $meta.diagnose -eq '1' -or $meta.rgp -eq 'True'
+$diag = $meta.experiment68 -or $meta.gpu69 -eq '1' -or $meta.diagnose -eq '1' -or $meta.rgp -eq 'True'
 $events = [Collections.Generic.List[object]]::new()
 $columns = [Collections.Generic.List[string]]::new()
 $old = $null
@@ -87,10 +87,10 @@ if (!$policy -or $policy.enabled -ne $meta.opt55 -or $policy.supported -ne 'true
     $baseMask -ne $meta.opt47 -or $policy.cache_mb -ne $meta.cache_mib -or $policy.diagnostic -ne 'false') {
     Write-Warning 'Missing or different effective device policy. Benchmark omitted.'; return
 }
-if ($meta.edition -eq '67' -and (Select-String -LiteralPath "$Stem.log" -Pattern '0x8007000E|did not finish suspending|Opt61 lifecycle phase=timeout|\sERROR\s' -Quiet)) {
+if ($meta.edition -in '67','69' -and (Select-String -LiteralPath "$Stem.log" -Pattern '0x8007000E|did not finish suspending|Opt61 lifecycle phase=timeout|\sERROR\s' -Quiet)) {
     Write-Warning 'Session errors or incomplete shutdown. See Opt67 report. No benchmark score.'; return
 }
-if ($meta.edition -eq '67') {
+if ($meta.edition -in '67','69') {
     $conflicts = @(Select-String -LiteralPath "$Stem.log" -Pattern '\bOpt67 reads ')
     if ($conflicts.Count -ne 1 -or $conflicts[0].Line -notmatch '\bOpt67 reads stale=0 overlap=0\b') {
         Write-Warning 'Missing final read counters or conflicting ownership. Diagnostic results only.'; return
@@ -104,7 +104,7 @@ if ($meta.edition -eq '67') {
         }
     }
 }
-if ($meta.edition -in '60','67') {
+if ($meta.edition -in '60','67','69') {
     foreach ($key in @('prepare','mirror')) {
         $requested = if ($key -eq 'prepare') { $meta.mip59 } else { $meta.mirror59 }
         $policy60 = Select-String -LiteralPath "$Stem.log" -Pattern "\bOpt59 $key report=\d+ enabled=([01])\b"

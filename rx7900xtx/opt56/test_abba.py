@@ -159,6 +159,27 @@ class Scorer(unittest.TestCase):
                          f"Opt63 prepare report=1 enabled={mip}\nOpt67 resources report=1\n")
             log.write_text(data)
 
+    def test_opt69_frozen_play_rejects_captures_and_experiments(self):
+        self.frozen()
+        for base in self.stems:
+            info, log = (Path(str(base) + suffix) for suffix in (".run.txt", ".log"))
+            info.write_text(info.read_text().replace("edition=67", "edition=69\nband68=Off\ngpu69=0\n"
+                                                    "baseline69=0\nfsr68=4.1.2"))
+            log.write_text(log.read_text().replace("launch LARP_", "launch LARP_OPT69_GPU=0 LARP_"))
+        self.assertTrue(compare(self.stems, trial="bundle"))
+        for path, key, value in (
+            (info, "edition=69", "edition=67"), (info, "gpu69=0", "gpu69=1"),
+            (info, "band68=Off", "band68=High"), (info, "fsr68=4.1.2", "fsr68=3.1.6"),
+            (info, "baseline69=0", "baseline69=0\nexperiment68=Quality"),
+            (log, "LARP_OPT69_GPU=0", "LARP_OPT69_GPU=1"),
+            (log, "Opt67 reads", "Opt69 phase\nOpt67 reads")
+        ):
+            old = path.read_text()
+            path.write_text(old.replace(key, value))
+            with self.subTest(value=value), self.assertRaises(ValueError):
+                compare(self.stems, trial="bundle")
+            path.write_text(old)
+
     def test_opt67_bundle_is_a_distinct_trial(self):
         self.frozen()
         self.assertTrue(compare(self.stems, trial="bundle"))

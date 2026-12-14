@@ -50,6 +50,19 @@ pub(crate) fn capture() -> bool {
     mode() == Mode::Capture && diagnose() && crate::opt55::enabled(54)
 }
 
+/// Opt69 is a diagnostic consumer of Opt54 marks. No shader or pipeline
+/// choice is made here. The adapter can be unavailable during startup,
+/// so cache only the requested flags.
+#[inline]
+pub(crate) fn gpu69() -> bool {
+    static REQUEST: OnceLock<bool> = OnceLock::new();
+    *REQUEST.get_or_init(|| {
+        std::env::var("LARP_OPT69_GPU").as_deref() == Ok("1")
+            && std::env::var("LARP_OPT64_PHASES").as_deref() == Ok("1")
+    }) && diagnose()
+        && crate::opt55::enabled(54)
+}
+
 fn retain_enabled() -> bool {
     mode().candidate() && mode().tracing() == crate::opt55::diagnose() && crate::opt55::enabled(48)
 }

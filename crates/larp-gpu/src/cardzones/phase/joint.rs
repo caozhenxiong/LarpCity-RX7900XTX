@@ -2,6 +2,8 @@
 //! shader. No waits, address logging, or inference of indirect group counts.
 use std::collections::HashMap;
 
+mod opt69;
+
 const LIMIT: usize = 4096;
 const TOP: usize = 96;
 const MIXED: [u32; 3] = [u32::MAX; 3];
@@ -105,12 +107,16 @@ impl Time {
         }
     }
 
-    fn fields(&self, scale: f64) -> String {
-        let shape = match self.shape {
+    fn shape_label(&self) -> String {
+        match self.shape {
             None => "unknown".to_owned(),
             Some(MIXED) => "mixed".to_owned(),
             Some([x, y, z]) => format!("{x}x{y}x{z}"),
-        };
+        }
+    }
+
+    fn fields(&self, scale: f64) -> String {
+        let shape = self.shape_label();
         format!(
             "stretches={} ms_per_frame={:.8} draws={} dispatches={} mesh={} indirect={} groups={} shape={shape}",
             self.stretches,
@@ -137,6 +143,7 @@ pub(super) struct Joint {
     fixed: HashMap<u64, Time>,
     overflow: Time,
     unparsed: u64,
+    coverage: Option<opt69::Coverage>,
 }
 
 impl Default for Joint {
@@ -149,6 +156,7 @@ impl Default for Joint {
             fixed,
             overflow: Time::default(),
             unparsed: 0,
+            coverage: crate::opt56::gpu69().then(opt69::Coverage::default),
         }
     }
 }
@@ -169,12 +177,15 @@ pub(super) fn parse(program: &str) -> Option<(&'static str, u64)> {
 impl Joint {
     pub(super) fn add(&mut self, phase: u8, program: &str, ticks: u64, calls: &Calls) {
         let Some((stage, hash)) = parse(program) else {
-            if program.starts_with(super::super::DRAWS)
+            let shader = program.starts_with(super::super::DRAWS)
                 || program.starts_with("compute ")
                 || program.contains(" [compute ")
-                || matches!(program, "draws" | "dispatches")
-            {
+                || matches!(program, "draws" | "dispatches");
+            if shader {
                 self.unparsed += 1;
+            }
+            if let Some(coverage) = &mut self.coverage {
+                coverage.unresolved(phase, shader, ticks);
             }
             return;
         };
@@ -192,12 +203,15 @@ impl Joint {
         };
         if self.rows.len() >= LIMIT && !self.rows.contains_key(&key) {
             self.overflow.add(ticks, calls);
+            if let Some(coverage) = &mut self.coverage {
+                coverage.overflow(phase, ticks);
+            }
         } else {
             self.rows.entry(key).or_default().add(ticks, calls);
         }
     }
 
-    pub(super) fn emit(self, window: u8, queue: usize, scale: f64) {
+    pub(super) fn emit(self, window: u8, queue: usize, scale: f64, bins: &[super::Row]) {
         for (hash, generation) in crate::shader_replace::tracked_hashes() {
             let Some(row) = u64::from_str_radix(hash, 16)
                 .ok()
@@ -249,6 +263,9 @@ impl Joint {
             self.overflow.ticks as f64 * scale,
             self.unparsed
         );
+        if let Some(coverage) = self.coverage {
+            coverage.emit(window, queue, scale, bins, &rows, psos);
+        }
     }
 }
 

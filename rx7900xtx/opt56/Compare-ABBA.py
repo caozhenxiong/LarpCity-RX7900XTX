@@ -148,14 +148,17 @@ def read(stem, expected):
         meta[name] = val.strip().lower()
     # Opt60/67 vary only mip preparation. All other switches, shader
     # settings and the exact warmup plan must be identical across the pair.
+    if meta.get("edition") == "69":
+        require(meta.get("band68") == "off" and meta.get("gpu69") == "0" and not meta.get("experiment68")
+                and meta.get("fsr68") == "4.1.2" and meta.get("baseline69") == "0", "wrong Opt69 trial")
     leg = expected
     prepared = expected in {"prepare", "bundle_a", "bundle_b"}
     if expected in {"bundle_a", "bundle_b"}:
-        require(meta.get("edition") == "67", "bundle requires Opt67")
+        require(meta.get("edition") in {"67","69"}, "bundle requires Opt67")
     if prepared:
-        require(meta.get("edition") in {"60","67"}, "preparation requires Opt60/67")
+        require(meta.get("edition") in {"60","67","69"}, "preparation requires Opt60/67")
         expected = "base"
-    if meta.get("edition") in {"60","67"}:
+    if meta.get("edition") in {"60","67","69"}:
         require(expected == "base" and meta.get("mip59") == str(int(prepared))
                 and meta.get("sample60") == "0" and meta.get("mirror59") in {"0", "1"}
                 and meta.get("learnpso") in {"0", "1"}
@@ -170,6 +173,9 @@ def read(stem, expected):
         require(re.fullmatch(f"[0-9a-f]{{{n}}}", meta[k]), f"invalid {k}")
 
     log = ANSI.sub("", text("log"))
+    if meta.get("edition") == "69":
+        require("LARP_OPT69_GPU=0" in log and "Opt69 " not in log and "LARP_OPT69_GPU=1" not in log,
+                "unexpected Opt69 capture")
     require("title: ending (suspended)" in log and not re.search(
         r" GPU sample begin|\sERROR\s|panicked at|Opt5[78] (timeline|capture) ", log),
         "missing clean shutdown, sampling or error in log")
@@ -183,11 +189,11 @@ def read(stem, expected):
         policy = dict(re.findall(r"(\w+)=(\S+)", hits[0].lower()))
         require(all(policy.get(k) == v for k, v in fields.items()), f"inactive or different {label} policy")
 
-    if meta.get("edition") in {"60","67"}:
+    if meta.get("edition") in {"60","67","69"}:
         for name, key in (("prepare", "mip59"), ("mirror", "mirror59")):
             states = re.findall(rf"\bOpt59 {name} report=\d+ enabled=([01])\b", log)
             require(states and all(v == meta[key] for v in states), "Opt59 runtime mismatch")
-    sizes = checked_trial(stem, meta, log, leg) if meta.get("edition") == "67" else None
+    sizes = checked_trial(stem, meta, log, leg) if meta.get("edition") in {"67","69"} else None
     win = unique(rows("windows"), "endUTC")
     queues = unique((q for q in rows("queues") if q["queue"] == "0"), "report")
     stream = unique(rows("stream"), "report")
@@ -293,15 +299,15 @@ def stats(rows):
 
 
 def compare(stems, span=None, trial="mip"):
-    opt60 = bool({"edition=60","edition=67"}.intersection(Path(str(stems[0]) + ".run.txt").read_text(encoding="utf-8-sig").splitlines()))
+    opt60 = bool({"edition=60","edition=67","edition=69"}.intersection(Path(str(stems[0]) + ".run.txt").read_text(encoding="utf-8-sig").splitlines()))
     require(trial in {"bundle", "mip"}, "invalid trial")
     a, b = ("bundle_a", "bundle_b") if trial == "bundle" else ("base", "prepare" if opt60 else "retain")
     runs = [read(s, mode) for s, mode in zip(stems, (a, b, b, a), strict=True)]
     require(all(("edition" in m) == opt60 for m, *_ in runs), "mixed editions")
     if opt60:
         keys = ("edition", "learnpso", "mirror59", "hints_sha256")
-        if any(r[0]["edition"] == "67" for r in runs):
-            require(all(r[0]["edition"] == "67" for r in runs), "mixed editions")
+        if any(r[0]["edition"] in {"67","69"} for r in runs):
+            require(all(r[0]["edition"] in {"67","69"} for r in runs), "mixed editions")
             keys += ("freeze_id", "history_sha256", "controls_sha256", "data_sha256", "hot_keys", "_cache")
             if trial == "mip":
                 keys += ("drain61", "gaps62", "prepare63", "phases64", "pso65", "late66", "recheck67")

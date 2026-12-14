@@ -10,7 +10,10 @@ use windows::Win32::Graphics::Direct3D12::*;
 use windows::Win32::Graphics::Dxgi::Common::DXGI_SAMPLE_DESC;
 
 const WATCH: [&str; 3] = ["a53a7977fe762268", "2dc364df5d3278b8", "71883e40620a567a"];
+const WATER: [&str; 2] = ["915ed81ea580a276", "8bbcbda6008eaa37"];
+const TARGETS: usize = WATCH.len() + WATER.len();
 const LIMIT: usize = 12;
+const LIGHT_RESERVE: usize = 8;
 const MAX_ROWS: usize = 128;
 const EVERY: u64 = 17;
 const OFFSET: u64 = 16;
@@ -18,9 +21,17 @@ const BYTES: u64 = OFFSET + PART_BYTES * SPLIT as u64;
 static NEXT: AtomicU64 = AtomicU64::new(1);
 static LIST_ID: AtomicU64 = AtomicU64::new(1);
 static WINDOW: AtomicU64 = AtomicU64::new(1);
-static ELIGIBLE: [AtomicU64; 3] = [const { AtomicU64::new(0) }; 3];
-static PENDING: [AtomicU64; 3] = [const { AtomicU64::new(0) }; 3];
-static ISSUED: [AtomicU64; 3] = [const { AtomicU64::new(0) }; 3];
+static ELIGIBLE: [AtomicU64; TARGETS] = [const { AtomicU64::new(0) }; TARGETS];
+static PENDING: [AtomicU64; TARGETS] = [const { AtomicU64::new(0) }; TARGETS];
+static ISSUED: [AtomicU64; TARGETS] = [const { AtomicU64::new(0) }; TARGETS];
+
+fn label(target: usize) -> (&'static str, &'static str) {
+    if target < WATCH.len() {
+        ("Opt58", WATCH[target])
+    } else {
+        ("Opt69", WATER[target - WATCH.len()])
+    }
+}
 
 #[derive(Clone, Copy, Default)]
 pub(crate) struct Layout {
@@ -111,8 +122,13 @@ impl Slot {
         Some(Self { heap: heap?, back })
     }
 
-    fn acquire() -> Option<Self> {
+    fn acquire(target: usize) -> Option<Self> {
         let mut p = pool().try_lock().ok()?;
+        // Maintain the original 12-slot ceiling, including quarantined
+        // slots. Water samples must yield under readback pressure.
+        if target >= WATCH.len() && LIMIT - p.created + p.free.len() <= LIGHT_RESERVE {
+            return None;
+        }
         if let Some(slot) = p.free.pop() {
             return Some(slot);
         }
@@ -238,7 +254,7 @@ struct Sample {
 #[derive(Default)]
 struct Recording {
     generation: u64,
-    calls: [Counts; 3],
+    calls: [Counts; TARGETS],
     execution: Execution,
     capture: Option<(Sample, Slot)>,
 }
@@ -268,8 +284,9 @@ struct Row {
 
 #[derive(Default)]
 struct Window {
-    counts: [Counts; 3],
+    counts: [Counts; TARGETS],
     rows: Vec<Row>,
+    water: Vec<Row>,
 }
 
 fn window() -> &'static Mutex<Window> {
@@ -280,11 +297,19 @@ fn window() -> &'static Mutex<Window> {
 fn selected(target: usize, index: u64) -> bool {
     // Stagger phases: programs with identical frequency may share one
     // recording, which can own only one private readback slot.
-    index % EVERY == (target as u64 * EVERY / WATCH.len() as u64)
+    let offset = if target < WATCH.len() {
+        target as u64 * EVERY / WATCH.len() as u64
+    } else {
+        [2, 8][target - WATCH.len()]
+    };
+    index % EVERY == offset
 }
 
 pub(crate) fn begin(list: &HostList, hash: &str, source: &ID3D12Resource, at: u64, layout: Layout) -> Option<Pair> {
-    let target = WATCH.iter().position(|&h| h == hash)?;
+    let target = WATCH.iter().position(|&h| h == hash).or_else(|| {
+        let i = WATER.iter().position(|&h| h == hash)?;
+        crate::opt56::gpu69().then_some(WATCH.len() + i)
+    })?;
     if !list.is_title() {
         return None;
     }
@@ -302,7 +327,9 @@ pub(crate) fn begin(list: &HostList, hash: &str, source: &ID3D12Resource, at: u6
     count.host += u64::from(layout.calls());
     count.split += u64::from(layout.split);
     count.fallback += u64::from(layout.fallback);
-    let Some(bytes) = layout.bytes(at) else {
+    let Some(bytes) = layout.bytes(at).filter(|_| {
+        target < WATCH.len() || (crate::cardzones::phase_id() == 11 && !layout.split && layout.stride == 12)
+    }) else {
         count.unsupported += 1;
         return None;
     };
@@ -323,7 +350,7 @@ pub(crate) fn begin(list: &HostList, hash: &str, source: &ID3D12Resource, at: u6
         count.full += 1;
         return None;
     }
-    let Some(slot) = Slot::acquire() else {
+    let Some(slot) = Slot::acquire(target) else {
         count.full += 1;
         return None;
     };
@@ -487,7 +514,9 @@ impl OnList {
             dst.merge(src, execution.executions as u64);
         }
         if let Some(r) = row {
-            if w.rows.len() == MAX_ROWS {
+            let water = r.sample.target >= WATCH.len();
+            let used = if water { w.water.len() } else { w.rows.len() };
+            if used == MAX_ROWS {
                 w.counts[r.sample.target].overflow += 1;
             } else {
                 match r.status {
@@ -496,7 +525,12 @@ impl OnList {
                     "replay" | "skipped" => {}
                     _ => w.counts[r.sample.target].invalid += 1,
                 }
-                w.rows.push(r);
+                // Water cannot displace Opt58 records or earn Opt60/66 credit.
+                if water {
+                    w.water.push(r);
+                } else {
+                    w.rows.push(r);
+                }
             }
         }
     }
@@ -533,10 +567,8 @@ impl Counts {
     }
 }
 
-// Opt60 scheduling feedback uses only the fixed Opt56 comparison stratum:
-// first call in lighting (phase ID 1), graphics queue, original split and
-// packed layout. Never pool other ordinals, zero work or cross-window flights.
-fn comparable(w: &Window, report: u64, row: &Row) -> bool {
+// Never pool other ordinals, zero work or cross-window flights.
+fn same_window(w: &Window, report: u64, row: &Row) -> bool {
     let sample = row.sample;
     let ex = row.execution;
     let layout = sample.layout;
@@ -544,9 +576,16 @@ fn comparable(w: &Window, report: u64, row: &Row) -> bool {
     row.status == "paired" && row.groups > 0 && row.ticks > 0 && row.hz > 0
         && sample.recorded_report == report && ex.report == report
         && ex.executions == 1 && ex.queue == crate::queues::GRAPHICS
-        && sample.ordinal == 1 && sample.phase == 1
-        && layout.stride == 12 && layout.split == (target != 0)
+        && sample.ordinal == 1 && layout.stride == 12
         && layout.bytes(0).is_some() && w.counts[target].overflow == 0
+}
+
+// Opt60 scheduling feedback uses only the original three Opt56 lighting
+// targets, graphics queue, original split and packed layout.
+fn comparable(w: &Window, report: u64, row: &Row) -> bool {
+    let s = row.sample;
+    s.target < WATCH.len() && s.phase == 1 && s.layout.split == (s.target != 0)
+        && same_window(w, report, row)
 }
 
 fn matched(w: &Window, report: u64) -> [u16; 3] {
@@ -597,6 +636,26 @@ fn emit64(w: &Window, report: u64) {
     }
 }
 
+// Dedicated XYZ and timestamp pairs only. The enclosing phase and PSO
+// stretches also include setup, copies and barriers; never divide their
+// durations by the group count from this sparse sample.
+fn paired69(w: &Window, report: u64) -> [Paired64; WATER.len()] {
+    let mut bins = [Paired64::default(); WATER.len()];
+    for row in &w.water {
+        let s = row.sample;
+        if !(WATCH.len()..TARGETS).contains(&s.target) || s.phase != 11 || s.layout.split
+            || row.nonempty != 1 || !same_window(w, report, row)
+        {
+            continue;
+        }
+        let bin = &mut bins[s.target - WATCH.len()];
+        bin.samples += 1;
+        bin.groups += row.groups;
+        bin.gpu_us += row.ticks as f64 * 1e6 / row.hz as f64;
+    }
+    bins
+}
+
 pub(crate) fn report(report: u64) -> [u16; 3] {
     WINDOW.store(report + 1, Relaxed);
     let w = std::mem::take(&mut *window().lock().unwrap_or_else(|e| e.into_inner()));
@@ -604,15 +663,26 @@ pub(crate) fn report(report: u64) -> [u16; 3] {
     if crate::cardzones::phases64() {
         emit64(&w, report);
     }
+    if crate::opt56::gpu69() {
+        let queue = crate::queues::GRAPHICS;
+        for (shader, bin) in WATER.into_iter().zip(paired69(&w, report)) {
+            if bin.samples > 0 {
+                tracing::info!(
+                    "Opt69 pairs report={report} queue={queue} phase=11 shader={shader} ordinal=1 nonempty=1 samples={} groups={} gpu_us={:.8} ns_group={:.8}",
+                    bin.samples, bin.groups, bin.gpu_us, bin.gpu_us * 1e3 / bin.groups as f64
+                );
+            }
+        }
+    }
     for (i, c) in w.counts.iter().enumerate() {
-        let shader = WATCH[i];
+        let (tag, shader) = label(i);
         let pending = PENDING[i].load(Relaxed);
         let captured = ISSUED[i].swap(0, Relaxed);
         if c.recorded == 0 && pending == 0 && captured == 0 {
             continue;
         }
         tracing::info!(
-            "Opt58 indirect report={report} shader={shader} recorded={} logical={} host={} split={} fallback={} unsupported={} eligible={} selected={} captured={captured} paired={} zero={} replay={} skipped={} full={} invalid={} overflow={} pending={pending}",
+            "{tag} indirect report={report} shader={shader} recorded={} logical={} host={} split={} fallback={} unsupported={} eligible={} selected={} captured={captured} paired={} zero={} replay={} skipped={} full={} invalid={} overflow={} pending={pending}",
             c.recorded,
             c.logical,
             c.host,
@@ -630,8 +700,9 @@ pub(crate) fn report(report: u64) -> [u16; 3] {
             c.overflow,
         );
     }
-    for r in w.rows {
+    for r in w.rows.into_iter().chain(w.water) {
         let s = r.sample;
+        let (tag, shader) = label(s.target);
         let ex = r.execution;
         let l = s.layout;
         let mut data = String::new();
@@ -649,8 +720,8 @@ pub(crate) fn report(report: u64) -> [u16; 3] {
             );
         }
         tracing::info!(
-            "Opt58 dispatch report={report} shader={} status={} sample={} frame={} queue={} submit={} list={} generation={} run={} executions={} ordinal={} phase={} split={} host={} stride={} max={} counted={} fallback={} recorded_frame={} recorded_report={} submit_report={} fence={}{}",
-            WATCH[s.target],
+            "{tag} dispatch report={report} shader={} status={} sample={} frame={} queue={} submit={} list={} generation={} run={} executions={} ordinal={} phase={} split={} host={} stride={} max={} counted={} fallback={} recorded_frame={} recorded_report={} submit_report={} fence={}{}",
+            shader,
             r.status,
             s.id,
             ex.frame,
@@ -822,6 +893,111 @@ mod tests {
             c.merge(src, n);
         }
         assert_eq!((c.recorded, c.logical, c.host, c.replay, c.skipped), (3, 3, 12, 1, 1));
+    }
+
+    #[test]
+    fn opt69_preserves_the_original_light_schedule_and_has_disjoint_water_offsets() {
+        let mut seen = [0; TARGETS];
+        for index in 0..EVERY {
+            let targets = (0..TARGETS).filter(|&i| selected(i, index)).collect::<Vec<_>>();
+            assert!(targets.len() <= 1);
+            for i in targets {
+                seen[i] += 1;
+                assert_eq!(index, [0, 5, 11, 2, 8][i]);
+                assert_eq!(label(i).0, if i < WATCH.len() { "Opt58" } else { "Opt69" });
+            }
+        }
+        assert_eq!(seen, [1; TARGETS]);
+    }
+
+    #[test]
+    fn opt69_no_water_credit_or_cross_window_and_replay_contamination() {
+        let hit = Row {
+            sample: Sample { target: WATCH.len(), ordinal: 1, phase: 11, layout: packed(false),
+                recorded_report: 42, ..Default::default() },
+            generation: 6, execution: Execution { report: 42, executions: 1, ..Default::default() },
+            fence: 1, status: "paired", args: [[0; 3]; 4], nonempty: 1, groups: 100, ticks: 4, hz: 1_000_000,
+        };
+        let mut w = Window::default();
+        w.water.extend([
+            hit,
+            Row { groups: 200, ticks: 12, hz: 2_000_000, ..hit },
+            Row { sample: Sample { target: WATCH.len() + 1, ..hit.sample }, ..hit },
+            Row { sample: Sample { target: 0, ..hit.sample }, ..hit },
+            Row { sample: Sample { phase: 1, ..hit.sample }, ..hit },
+            Row { sample: Sample { ordinal: 2, ..hit.sample }, ..hit },
+            Row { sample: Sample { layout: packed(true), ..hit.sample }, ..hit },
+            Row { sample: Sample { recorded_report: 41, ..hit.sample }, ..hit },
+            Row { execution: Execution { report: 43, ..hit.execution }, ..hit },
+            Row { execution: Execution { executions: 2, ..hit.execution }, ..hit },
+            Row { execution: Execution { queue: 1, ..hit.execution }, ..hit },
+            Row { status: "replay", ..hit },
+            Row { nonempty: 0, ..hit },
+            Row { ticks: 0, ..hit },
+            Row { groups: 0, ..hit },
+            Row { hz: 0, ..hit },
+        ]);
+        let [a, b] = paired69(&w, 42);
+        assert_eq!((a.samples, a.groups, a.gpu_us), (2, 300, 10.));
+        assert_eq!((b.samples, b.groups, b.gpu_us), (1, 100, 4.));
+        assert_eq!(matched(&w, 42), [0; 3]);
+        assert_eq!(paired69(&w, 43).map(|b| b.samples), [0, 0]);
+        w.counts[WATCH.len()].overflow = 1;
+        assert_eq!(paired69(&w, 42).map(|b| b.samples), [0, 1]);
+    }
+
+    #[test]
+    #[ignore = "run alone with RX 7900 XTX, diagnostic capture profile and LARP_OPT69_GPU=1"]
+    fn opt69_gpu_water_snapshot_survives_overwrite() {
+        use crate::queues::GRAPHICS;
+        use std::time::{Duration, Instant};
+        let host = crate::host::host().expect("D3D12 device");
+        assert!(crate::opt56::gpu69() && crate::opt56::capture());
+        let (_, hz) = host.queue_clock(GRAPHICS).unwrap();
+        // SAFETY: private test fence, signalled only on the graphics queue.
+        let fence: ID3D12Fence = unsafe { host.device.CreateFence(0, D3D12_FENCE_FLAG_NONE).unwrap() };
+        let (src, ptr) = host.upload_buffer(crate::hostmem::Pool::Upload, PART_BYTES).unwrap();
+        // SAFETY: exactly one initialized upload record.
+        unsafe { ptr.cast::<[u32; 3]>().write_unaligned([115_200, 1, 1]) };
+        for (i, hash) in WATER.into_iter().enumerate() {
+            let mut list = host.new_list().unwrap();
+            list.mark_title();
+            let target = WATCH.len() + i;
+            let index = (0..EVERY).find(|&n| selected(target, n)).unwrap();
+            ELIGIBLE[target].store(index, Relaxed);
+            // Use the first GPU-produced tuple as an ordinary unsplit
+            // argument, then overwrite it. No title shader or game launch.
+            let (dst, at) = crate::indirect::bound_split(&list, (&src, 0)).unwrap();
+            let old = crate::cardzones::title_records(Some("phase 11: scene water"));
+            let pair = begin(&list, hash, &dst, at, packed(false)).expect("water sample");
+            crate::cardzones::title_records(old);
+            pair.finish(&list);
+            barriers::wait(&list, Wait::CopyBefore);
+            // SAFETY: one 12-byte record, offsets and resources from bound_split.
+            unsafe { list.list.CopyBufferRegion(&dst, at, &src, 0, PART_BYTES) };
+            barriers::wait(&list, Wait::CopyAfter);
+            list.close();
+            let value = i as u64 + 1;
+            list.light58.submitted(value, GRAPHICS, 0);
+            host.run_own_on_queue_for_test(GRAPHICS, &list.list, &fence, value).unwrap();
+            let until = Instant::now() + Duration::from_secs(15);
+            let done = loop {
+                // SAFETY: the test owns this fence through completion.
+                let done = unsafe { fence.GetCompletedValue() };
+                assert_ne!(done, u64::MAX);
+                if done >= value { break done; }
+                assert!(Instant::now() < until, "test queue timed out");
+                std::thread::sleep(Duration::from_millis(1));
+            };
+            list.light58.landed(list.id(), GRAPHICS, value, value, || (done, hz));
+            let row = window().lock().unwrap().water[i];
+            assert_eq!((row.sample.target, row.sample.phase, row.status), (target, 11, "paired"));
+            assert_eq!(row.args, [[65_535, 1, 1], [0; 3], [0; 3], [0; 3]]);
+            assert_eq!(row.groups, 65_535);
+            assert_eq!(PENDING[target].load(Relaxed), 0);
+            list.release();
+        }
+        assert!(window().lock().unwrap().rows.is_empty());
     }
 
     #[test]

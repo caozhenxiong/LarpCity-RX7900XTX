@@ -909,6 +909,17 @@ impl HostPipeline {
             };
             tracing::trace!(?shaders, "host pipeline: made");
             crate::host::name(&pso, || format!("{shaders:?}"));
+            // Successful creation, including native blob reuse. Identify the
+            // final translated bytes after any replacement. Do not hash per
+            // dispatch or assume that a built PSO has actually executed.
+            if crate::opt56::gpu69() {
+                tracing::info!(
+                    "Opt69 binary shader={} dxil_blake3={} bytes={}",
+                    stages[0].0.hash,
+                    blake3::hash(dxil(0)),
+                    dxil(0).len()
+                );
+            }
             return Some(HostPipeline {
                 compute: true,
                 mesh: false,

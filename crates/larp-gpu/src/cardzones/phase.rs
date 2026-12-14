@@ -140,7 +140,7 @@ impl Bins {
     pub(super) fn emit(self, window: u8, queue: usize, scale: f64) {
         let ms = |ticks: u64| ticks as f64 * scale;
         if let Some(joint) = self.joint {
-            joint.emit(window, queue, scale);
+            joint.emit(window, queue, scale, &self.rows);
         }
         for (id, mut row) in self.rows.into_iter().enumerate() {
             if row.count == 0 {

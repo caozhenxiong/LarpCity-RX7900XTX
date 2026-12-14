@@ -1,15 +1,17 @@
-# Shared launcher for the standalone Opt56, Opt60 and Opt67 packages. Scoring never starts timestamp capture.
+# Shared launcher for the standalone Opt56, Opt60, Opt67 and Opt69 packages. Scoring never starts timestamp capture.
 param(
     [switch]$CheckOnly, [switch]$Intro, [switch]$Diagnose, [switch]$Rgp,
     [switch]$Opt60Baseline, [switch]$WarmOnly, [switch]$NoReadback, [switch]$Retain,
     [switch]$NoPrepare, [switch]$BaselineHints, [switch]$LegacySampling, [switch]$MirrorLookup,
-    [switch]$FreezeHints, [switch]$ThawHints, [switch]$FrozenTrial
+    [switch]$FreezeHints, [switch]$ThawHints, [switch]$FrozenTrial,
+    [switch]$Opt67Baseline, [ValidateSet('High','Low','Off')][string]$Band='High',
+    [ValidateSet('Quality','Balanced','Fsr316','Fsr234')][string]$Experiment
 )
 $ErrorActionPreference = 'Stop'
 if (![Environment]::Is64BitProcess) { throw 'Start in 64-bit Windows PowerShell.' }
 if (($CheckOnly -and $WarmOnly) -or ($Rgp -and ($Diagnose -or $WarmOnly))) { throw 'Choose only one check, warmup or capture mode.' }
 if (($NoReadback -and !$Diagnose) -or ($Retain -and ($Rgp -or $WarmOnly)) -or
-    ($Diagnose -and $WarmOnly -and [IO.Path]::GetFileName($PSCommandPath) -ne 'Launch-Opt67.ps1')) {
+    ($Diagnose -and $WarmOnly -and [IO.Path]::GetFileName($PSCommandPath) -notin 'Launch-Opt67.ps1','Launch-Opt69.ps1')) {
     throw 'NoReadback requires Diagnose. Check profile and warmup compatibility.'
 }
 $Case = if ($Retain) { 'Retain' } else { 'Default' }
@@ -26,8 +28,18 @@ $cache = Join-Path $here 'cache'
 $logs = Join-Path $here 'logs'
 $checks = Join-Path $here 'checks'
 $shaders = Join-Path $bin 'shader-replace'
-$edition67 = [IO.Path]::GetFileName($PSCommandPath) -eq 'Launch-Opt67.ps1'
+$edition69 = [IO.Path]::GetFileName($PSCommandPath) -eq 'Launch-Opt69.ps1'
+$edition67 = $edition69 -or [IO.Path]::GetFileName($PSCommandPath) -eq 'Launch-Opt67.ps1'
 $edition60 = $edition67 -or [IO.Path]::GetFileName($PSCommandPath) -eq 'Launch-Opt60.ps1'
+$edition = if ($edition69) { 'Opt69' } elseif ($edition67) { 'Opt67' } elseif ($edition60) { 'Opt60' } else { 'Opt56' }
+if (($Opt67Baseline -or $PSBoundParameters.ContainsKey('Band')) -and (!$edition69 -or !$Diagnose)) {
+    throw 'Use Opt69 Diagnose for -Band or -Opt67Baseline.'
+}
+if ($edition69 -and $Rgp) { throw 'Use Diagnose-Opt69.cmd -Band High or Low for a gated RGP capture.' }
+if ($Experiment -and (!$edition69 -or $Diagnose -or $WarmOnly -or $FrozenTrial -or $FreezeHints -or $ThawHints -or
+    $Retain -or $Intro -or $Opt60Baseline -or $NoPrepare -or $BaselineHints -or $LegacySampling -or $MirrorLookup)) {
+    throw 'Opt68 experiments require an isolated, unscored Play-Opt69 run.'
+}
 if ($FreezeHints -or $ThawHints -or $FrozenTrial) {
     if (!$edition67) { throw 'Frozen trials require Opt67.' }
     if (($FreezeHints -or $ThawHints) -and $PSBoundParameters.Count -ne 1) {
@@ -40,7 +52,7 @@ if ($edition67) {
     . (Join-Path $checks 'Trial-Opt67.ps1')
     $marker67 = Join-Path $checks 'opt67-frozen.json'
     if ($ThawHints) {
-        $unlock = [Threading.Mutex]::new($false, 'Local\LarpCity-RX7900XTX-Opt67')
+        $unlock = [Threading.Mutex]::new($false, "Local\LarpCity-RX7900XTX-$edition")
         $owned = $false
         try {
             try { $owned = $unlock.WaitOne(0) } catch [Threading.AbandonedMutexException] { $owned = $true }
@@ -53,8 +65,9 @@ if ($edition67) {
 }
 if ($Opt60Baseline -and !$edition67) {throw 'Opt60Baseline requires Opt67.'}
 if (!$edition60 -and ($NoPrepare -or $BaselineHints -or $LegacySampling -or $MirrorLookup)) { throw 'Opt60 switches require Opt60.' }
-$edition = if ($edition67) { 'Opt67' } elseif ($edition60) { 'Opt60' } else { 'Opt56' }
 $mode = $edition
+if ($Experiment) { $mode += "-Experiment-$Experiment" }
+if ($Opt67Baseline) { $mode += '-Baseline67' }
 if ($Case -ne 'Default') { $mode += "-$Case" }
 if ($Diagnose) { $mode += '-Diagnose' }
 if ($NoReadback) { $mode += '-NoReadback' }
@@ -171,6 +184,7 @@ if ($edition60) { $keys += @('learnpso','mip59','sample60','mirror59') }
 $capacity = $null
 $features67 = [ordered]@{drain61='DRAIN';gaps62='GAPS';prepare63='PREPARE';phases64='PHASES';pso65='PSO';late66='LATE';recheck67='RECHECK'}
 if ($edition67) { $keys += @($features67.Keys) }
+if ($edition69) { $keys += @('rgp68','gpu69') }
 foreach ($entry in Get-Content -LiteralPath (Join-Path $here "$edition.ini")) {
     $item=($entry -replace '[;#].*$','').Trim()
     if (!$item) {continue}
@@ -210,13 +224,26 @@ if ($edition67) {
     }
     Write-Host "Opt67 $($extras67 -join ' ')"
 }
+$auto68 = $false
+if ($edition69) {
+    . (Join-Path $checks 'Trial-Opt68.ps1')
+    $ready = $Diagnose -and !$Opt67Baseline -and $env:LARP_OPT66_LATE -eq '1' -and $env:LARP_OPT64_PHASES -eq '1'
+    $auto68 = $ready -and $Band -ne 'Off' -and $switches.rgp68 -eq '1' -and !$WarmOnly
+    $env:LARP_OPT69_GPU = [string][int]($ready -and $switches.gpu69 -eq '1')
+    if (!$auto68) { $Band='Off' }
+    if ($auto68) {
+        . (Join-Path $checks 'Capture-Opt68.ps1')
+        $cli = Join-Path $here 'tools\RDTS\RadeonDeveloperPanelCLI.exe'
+    }
+    Write-Host "Opt68 RGP target=$Band / Opt69 GPU attribution=$env:LARP_OPT69_GPU"
+}
 function Update-LarpPriorityList([switch]$InspectOnly) {
     if ($FrozenTrial) {
         $null = Read-Trial67Freeze $here
         return
     }
     if ($edition60) {
-        & (Join-Path $checks 'Update-Opt60Hints.ps1') -HomeDir $here -Opt67:$edition67 -InspectOnly:$InspectOnly -Baseline:($switches.learnpso -eq '0')
+        & (Join-Path $checks 'Update-Opt60Hints.ps1') -HomeDir $here -Opt67:$edition67 -Opt69:$edition69 -InspectOnly:$InspectOnly -Baseline:($switches.learnpso -eq '0')
     } else {
         & (Join-Path $checks 'Update-Opt56Hints.ps1') -HomeDir $here -InspectOnly:$InspectOnly
     }
@@ -335,6 +362,11 @@ if ($Retain) { Write-Warning 'Opt59 is an experimental reference-retention chang
 if ($Diagnose) { Write-Host 'Adaptive GPU capture enabled. Diagnostic results are not scored.' }
 else { Write-Host 'Light frame, resource and Windows counters. No automatic GPU timestamps.' }
 if ($CheckOnly) {
+    if ($edition69) {
+        foreach ($tool in 'report69.py','baseline.csv','liveness.csv','Capture-Opt68.ps1','Trial-Opt68.ps1') {
+            if (!(Test-Path -LiteralPath (Join-Path $checks $tool) -PathType Leaf)) { throw "Missing $tool" }
+        }
+    }
     foreach ($tool in 'Summarize-Opt56.ps1','Analyze-Opt56.py','light60.py','Compare-ABBA.py','Compare-Opt56.ps1','Export-Opt47.ps1','Measure-Opt55Shaders.ps1') {
         if (!(Test-Path -LiteralPath (Join-Path $checks $tool) -PathType Leaf)) { throw "Missing $tool" }
     }
@@ -389,6 +421,15 @@ try {
             Move-Item -LiteralPath $old.FullName -Destination (Join-Path $logs ($stem + '-' + $stamp + $old.Name.Substring($stem.Length)))
         }
     }
+    if ($Experiment) {
+        $trial = Join-Path $logs ('experiment-' + $runId)
+        $trialHash = New-Opt68Experiment -Source $data -Destination $trial -Name $Experiment
+        $data = $trial
+        $env:LARP_DATA_DIR = $trial
+        if ($Experiment -eq 'Fsr316') { $env:LARP_FSR_VERSION = '3.1.6' }
+        if ($Experiment -eq 'Fsr234') { $env:LARP_FSR_VERSION = '2.3.4' }
+        Write-Host "Unscored $Experiment / FSR $env:LARP_FSR_VERSION / disposable saves $trial"
+    }
     $runFields = @("run=$runId","profile=$profile56","readback=$([int]($profile56 -eq 'capture'))","case=$Case","opt47=$mask","opt55=$nextMask","cache_mib=$capacity","diagnose=$env:LARP_OPT55_DIAG","rgp=$Rgp",
       "frame_rate=$env:LARP_FRAME_RATE","stream_budget=$($opt['stream_budget'])","workers=$workers",
       "settings=$((Get-FileHash -LiteralPath (Join-Path $data '7952987A\settings.ini')).Hash)",
@@ -420,6 +461,13 @@ try {
                 "warm_sha256=$warmHash")
         }
     }
+    if ($edition69) {
+        $runFields = @($runFields | Where-Object { $_ -ne 'edition=67' }) + @(
+            'edition=69',"gpu69=$env:LARP_OPT69_GPU","band68=$Band",
+            "fsr68=$env:LARP_FSR_VERSION","baseline69=$([int]$Opt67Baseline.IsPresent)"
+        )
+        if ($Experiment) { $runFields += @("source68_sha256=$trialHash","experiment68=$Experiment") }
+    }
     $runFields | Set-Content -LiteralPath (Join-Path $logs "$stem.run.txt") -Encoding Ascii
     if ($Rgp) {
         if (Get-Process -Name RadeonDeveloperPanel,RadeonDeveloperPanelCLI -ErrorAction SilentlyContinue) {
@@ -427,6 +475,10 @@ try {
         }
         $capture = Join-Path $logs "$stem-$stamp.rgp"
         $panel = Start-Rgp40 -Cli $cli -Capture $capture
+    }
+    if ($auto68) {
+        try { $panel = Start-Rgp68 -Cli $cli -Capture (Join-Path $logs "$stem.rgp") -Band $Band }
+        catch { Write-Warning "External capture unavailable. $($_.Exception.Message)" }
     }
     $process = Start-Process -FilePath $exe -WorkingDirectory $here -ArgumentList $arguments -NoNewWindow -PassThru -RedirectStandardOutput $log -RedirectStandardError $stderr
     $null = $process.Handle
@@ -439,7 +491,10 @@ try {
         $probe = [Opt40Trace.Probe]::new($process)
         while (!$process.WaitForExit(1000)) {
             if ($panel) {
-                try { Invoke-Rgp40Sample -Panel $panel -LogFile $stderr }
+                try {
+                    if ($auto68) { Invoke-Rgp68Sample -Panel $panel -LogFile $stderr -GamePid $process.Id }
+                    else { Invoke-Rgp40Sample -Panel $panel -LogFile $stderr }
+                }
                 catch { Write-Warning "RGP trigger unavailable. $($_.Exception.Message)" }
             }
             $sample = $probe.Sample()
@@ -461,6 +516,9 @@ try {
             try { $errorLog.CopyTo($outputLog) } finally { $errorLog.Dispose() }
         } finally { $outputLog.Dispose() }
     }
+    if ($panel -and $auto68) {
+        try { Stop-Rgp68 -Panel $panel; $panel=$null } catch { Write-Warning $_.Exception.Message }
+    }
     $exitCode = $process.ExitCode
     if ($FrozenTrial) {
         $checked = Read-Trial67Freeze $here
@@ -473,7 +531,7 @@ try {
     catch { Write-Warning "Summary failed. Raw logs retained. $($_.Exception.Message)" }
 } finally {
     if ($panel) {
-        try { Stop-Rgp40 -Panel $panel } catch { Write-Warning $_.Exception.Message }
+        try { if ($auto68) { Stop-Rgp68 -Panel $panel } else { Stop-Rgp40 -Panel $panel } } catch { Write-Warning $_.Exception.Message }
     }
     if ($locked) { $mutex.ReleaseMutex() }
     $mutex.Dispose()

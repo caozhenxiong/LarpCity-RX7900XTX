@@ -1,9 +1,10 @@
 # Install the tracked support files next to an existing standalone build.
 # The Opt40/47 wire formats remain valid. No writes to old packages.
-param([Parameter(Mandatory=$true)][string]$Package, [switch]$Opt60, [switch]$Opt67)
+param([Parameter(Mandatory=$true)][string]$Package, [switch]$Opt60, [switch]$Opt67, [switch]$Opt69)
 $ErrorActionPreference = 'Stop'
+if ($Opt69) { $Opt67=$true }
 if ($Opt67) { $Opt60=$true }
-$edition = if ($Opt67) { 'Opt67' } elseif ($Opt60) { 'Opt60' } else { 'Opt56' }
+$edition = if ($Opt69) { 'Opt69' } elseif ($Opt67) { 'Opt67' } elseif ($Opt60) { 'Opt60' } else { 'Opt56' }
 $dest = Get-Item -LiteralPath $Package
 if (!$dest.PSIsContainer -or $dest.Name -ne "LarpCity-RX7900XTX-$edition" -or ($dest.Attributes -band [IO.FileAttributes]::ReparsePoint)) { throw "Expected the independent $edition folder." }
 $checks = Get-Item -LiteralPath (Join-Path $dest.FullName 'checks')
@@ -35,7 +36,16 @@ if ($Opt60) {
     }
     if ($Opt67) {
         foreach ($file in 'report67.py','gpu67.py','lifetime67.py','Trial-Opt67.ps1') {
-            Copy-Item -LiteralPath (Join-Path $editionDir $file) -Destination $checks.FullName -Force
+            Copy-Item -LiteralPath (Join-Path $base "opt67\$file") -Destination $checks.FullName -Force
+        }
+        if ($Opt69) {
+            foreach ($file in 'Capture-Opt68.ps1','Trial-Opt68.ps1','report69.py','isa\baseline.csv','isa\liveness.csv') {
+                Copy-Item -LiteralPath (Join-Path $editionDir $file) -Destination $checks.FullName -Force
+            }
+            $seed = Join-Path $checks.FullName 'reference-Opt67.log'
+            if (!(Test-Path -LiteralPath $seed)) {
+                Copy-Item -LiteralPath (Join-Path $dest.Parent.FullName 'LarpCity-RX7900XTX-Opt67\logs\play-Opt67-Diagnose.log') -Destination $seed
+            }
         }
         $old60 = Join-Path $dest.Parent.FullName 'LarpCity-RX7900XTX-Opt60'
         $seed = Join-Path $checks.FullName 'reference-Opt60.log'
@@ -73,7 +83,21 @@ $iniName = $edition.ToLowerInvariant() + '.ini'
 if (!(Test-Path -LiteralPath (Join-Path $dest.FullName $iniName))) {
     Copy-Item -LiteralPath (Join-Path $editionDir $iniName) -Destination $dest.FullName
 }
-Copy-Item -LiteralPath (Join-Path $editionDir 'README.md') -Destination (Join-Path $dest.FullName "$edition-README.md") -Force
+$readme = Join-Path $editionDir 'README.md'
+$readmeOut = Join-Path $dest.FullName "$edition-README.md"
+if ($Opt69) {
+    $isa = Join-Path $checks.FullName 'isa'
+    if (!(Test-Path -LiteralPath $isa)) { New-Item -ItemType Directory -Path $isa | Out-Null }
+    if ((Get-Item -LiteralPath $isa).Attributes -band [IO.FileAttributes]::ReparsePoint) { throw 'Invalid ISA folder.' }
+    foreach ($name in 'README.md','baseline.csv','comparisons.csv','inferred.csv','liveness.csv') {
+        Copy-Item -LiteralPath (Join-Path $editionDir "isa\$name") -Destination $isa -Force
+    }
+    Copy-Item -LiteralPath (Join-Path $editionDir 'compare_outputs.py') -Destination $checks.FullName -Force
+    $content = [IO.File]::ReadAllText($readme).Replace('(isa/README.md)', '(checks/isa/README.md)')
+    [IO.File]::WriteAllText($readmeOut, $content, $utf8)
+} else {
+    Copy-Item -LiteralPath $readme -Destination $readmeOut -Force
+}
 
 # Reference traces are read locally and never bundled in the repository.
 $prior = Join-Path $dest.Parent.FullName 'LarpCity-RX7900XTX-Opt55'

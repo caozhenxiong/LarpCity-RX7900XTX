@@ -298,7 +298,8 @@ def main(stem):
     for event, code in {"policy":56, "partial":56, "texture":56, "summary":57, "timeline":57, "context":57,
                         "indirect":58, "dispatch":58, "prepare":59, "mirror":59, "sampling":60}.items():
         save(stem, f"{event}{code}", ev[event], run)
-    opt67 = meta.get("edition") == "67"
+    opt69 = meta.get("edition") == "69"
+    opt67 = opt69 or meta.get("edition") == "67"
     opt60 = opt67 or meta.get("edition") == "60"
     if opt60:
         import report60
@@ -306,7 +307,10 @@ def main(stem):
         save(stem, "priority60", plan, run)
     if opt67:
         import report67
-        report67.collect(stem, meta, save)
+        tables = report67.collect(stem, meta, save)
+        if opt69:
+            import report69
+            report69.collect(stem, meta, tables, ev["sampling"], save)
     if meta.get("diagnose") != "1":
         return
     windows = collect(stem, ev)
@@ -323,7 +327,7 @@ def main(stem):
     linked = correlate(ev)
     save(stem, "links57", linked, run)
     # Recovered traces and legacy Opt55 captures are useful but never scored.
-    version = "Opt67" if opt67 else "Opt60" if opt60 else "Opt56"
+    version = "Opt69" if opt69 else "Opt67" if opt67 else "Opt60" if opt60 else "Opt56"
     lines = [f"# {version} 持续低帧诊断", "", "仅用于定位。正式性能以无详细采样的配对游玩为准。", ""]
     if len(ev["policy"]) != 1 or ev["policy"][0].get("diagnose") != "1":
         lines.append("缺少 Opt56 运行时策略记录。旧日志不能补算缺失的子阶段和派发参数。")
@@ -342,6 +346,8 @@ def main(stem):
     lines.extend(["## GPU 光照", "", *advice, ""])
     if opt67:
         lines.insert(1, "\n[Opt61–67 专项诊断](%s.opt67.md)\n" % Path(stem).name)
+    if opt69:
+        lines.insert(1, "\n[Opt68–69 硬件与程序诊断](%s.opt69.md)\n" % Path(stem).name)
     Path(f"{stem}.diagnosis.md").write_text("\n".join(lines), encoding="utf-8")
     print(f"{version} diagnostics: {len(windows)} windows, {len(ev['dispatch'])} argument rows. {stem}.diagnosis.md")
 

@@ -214,7 +214,8 @@ def performance(stem, rows, meta):
             stats.append(dict(report=report, draws=draws, preset=mode.get("preset", "unverified"),
                               source=mode.get("source"), epoch=mode.get("epoch"), size_status=proof,
                               render=mode.get("render"), output=mode.get("output"), quality=int(quality),
-                              transition=mode.get("transition"), sampling=queue.get("sampling"), **metrics))
+                              transition=mode.get("transition"), sampling=queue.get("sampling"),
+                              configured_fg=win.get("configuredFrameGeneration"), **metrics))
             samples["all"].extend(values)
             if quality:
                 samples["quality"].extend(values)
@@ -262,7 +263,7 @@ def collect(stem, meta, save):
              f"分配失败记录 0x8007000E 在关闭前 {faults['earlier_oom']} 条，退出阶段 {faults['exit_oom']} 条。"]
     if not ending:
         lines.append("未找到有效退出边界。所有前段计数均为未分段数据。")
-    if meta.get("diagnose") == "1" or "recovered" in Path(stem).name:
+    if meta.get("diagnose") == "1" or meta.get("experiment68") or "recovered" in Path(stem).name:
         lines.append("诊断及恢复数据不参与正式计分。")
     for r in tables["system67"]:
         label = {"before_shutdown": "退出前", "shutdown": "退出后", "unsplit": "未分段"}[r["phase"]]
@@ -321,3 +322,4 @@ def collect(stem, meta, save):
             lines.append("缺少 Opt66 采样边界，旧采样模式的双队列数据仅保留原始记录。")
     Path(f"{stem}.opt67.md").write_text("\n".join(lines) + "\n", encoding="utf-8")
     print(f"Opt67: {stem}.opt67.md")
+    return tables
