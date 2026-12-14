@@ -1,6 +1,6 @@
 # RX 7900 XTX · Opt47 集成测试版
 
-基于 LarpCity 1.3.1 AMD 和 Opt40，面向 Windows 原生 D3D12 的 RX 7900 XTX。2026 年 12 月 14 日的本机构建。没有游戏内实测成绩。
+基于 LarpCity 1.3.1 AMD 和 Opt40，面向 Windows 原生 D3D12 的 RX 7900 XTX。2026 年 12 月 14 日的本机构建。[查看本轮游戏内实测](results-2026-12-14.md) · [分组 CSV](results-2026-12-14.csv) · [逐窗口 CSV](windows-2026-12-14.csv)
 
 ## 本轮只跑一次
 
