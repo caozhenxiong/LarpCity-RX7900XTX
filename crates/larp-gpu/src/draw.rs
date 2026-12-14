@@ -499,6 +499,7 @@ pub(crate) struct State {
     /// from ([`InputKey`]); none: the next draw that reads them records them.
     input_vertex: Option<InputKey>,
     input_index: Option<InputKey>,
+    sent_input: SentInput,
     /// The host copies those recordings named (whether the index buffer's,
     /// the copy, the address and bytes asked): a draw that records nothing
     /// again still notes its use of each ([`crate::shadow::Shadow::used_by`]).
@@ -843,6 +844,7 @@ impl State {
         self.memo.clear();
         self.input_vertex = None;
         self.input_index = None;
+        self.sent_input.clear();
         self.input_copies.clear();
         // The staged slots its lists named may be given back.
         self.live.end();
@@ -1766,20 +1768,25 @@ type RootSlot = (u32, Option<std::sync::Arc<crate::shadow::Shadow>>);
 /// slots agree.
 #[cfg(feature = "diagnostics")]
 pub(crate) static HEAP_VIEWS_ELSEWHERE: AtomicU64 = AtomicU64::new(0);
-/// Draws that recorded their vertex buffers or index buffer on the host
-/// list, and draws that found both as recorded ([`State::input_buffers`]).
+/// Draws that revalidated their vertex or index buffers, and draws that
+/// found both current ([`State::input_buffers`]).
 #[cfg(feature = "diagnostics")]
 static INPUT_SETS: [AtomicU64; 2] = [AtomicU64::new(0), AtomicU64::new(0)];
+#[cfg(feature = "diagnostics")]
+static INPUT_REBINDS_SAVED: [AtomicU64; 2] = [AtomicU64::new(0), AtomicU64::new(0)];
 
 /// The diagnostics report's line of [`INPUT_SETS`].
 #[cfg(feature = "diagnostics")]
 pub(crate) fn input_report(frames: f64) {
     let n = |k: usize| INPUT_SETS[k].swap(0, Ordering::Relaxed) as f64 / frames;
+    let saved = |k: usize| INPUT_REBINDS_SAVED[k].swap(0, Ordering::Relaxed) as f64 / frames;
     tracing::debug!(
-        "vertex and index buffers per frame: draws that recorded them on their host list {:.0}, draws that found them as \
-         recorded {:.0}",
+        "vertex and index buffers per frame: draws that revalidated views {:.0}, draws that found views current {:.0}, \
+         redundant IA binds removed vertex {:.0}, index {:.0}",
         n(0),
-        n(1)
+        n(1),
+        saved(0),
+        saved(1)
     );
 }
 /// Passes over the view heap's buffer views for shaders that pick them by
@@ -2256,9 +2263,8 @@ struct Had {
 /// Known from the root signature's set on ([`Sent::begin`]). Whatever else
 /// sets root arguments on the list, a pass of the layer's, sets its own
 /// root signature for them, after which the next bind sets the pipeline's
-/// again (`State::host_compute_lost`, `State::set_again`). A dword written
-/// alone into a block of constants leaves the block not known
-/// ([`Sent::forget`]).
+/// again (`State::host_compute_lost`, `State::set_again`). Split dispatches
+/// update individual words through the same cache.
 #[derive(Default)]
 struct Sent {
     had: [Vec<Had>; 2],
@@ -2274,6 +2280,28 @@ impl Sent {
     fn forget(&mut self, compute: bool, param: u32) {
         if let Some(h) = self.had[usize::from(compute)].get_mut(param as usize) {
             h.kind = 0;
+        }
+    }
+
+    fn update_compute_word(&mut self, param: u32, offset: u32, value: u32) -> bool {
+        if let Some(had) = self.had[1].get_mut(param as usize)
+            && had.kind == Arg::Constants as u8
+            && let Some(word) = had.words.get_mut(offset as usize)
+        {
+            return std::mem::replace(word, value) != value;
+        }
+        // One write cannot make the rest of an unknown block known.
+        self.forget(true, param);
+        true
+    }
+
+    /// # Safety
+    /// An open list with a compute root signature that has this constant.
+    unsafe fn compute_word(&mut self, list: &HostList, param: u32, offset: u32, value: u32) {
+        if self.update_compute_word(param, offset, value) {
+            unsafe { list.list.SetComputeRoot32BitConstant(param, value, offset) };
+        } else {
+            crate::cardzones::sample::saved(crate::cardzones::sample::Saved::Constant);
         }
     }
 
@@ -2385,6 +2413,37 @@ fn constant_span(old: Option<&[u32]>, new: &[u32]) -> std::ops::Range<usize> {
         .count();
     first..new.len() - tail
 }
+
+/// The views actually set on the command list. Buffer freshness and uses
+/// are tracked separately, even when the D3D12 bind can be reused.
+#[derive(Default)]
+struct SentInput {
+    vertex: Vec<D3D12_VERTEX_BUFFER_VIEW>,
+    index: Option<D3D12_INDEX_BUFFER_VIEW>,
+}
+
+impl SentInput {
+    fn clear(&mut self) {
+        self.vertex.clear();
+        self.index = None;
+    }
+
+    fn vertex_changed(&mut self, views: &[D3D12_VERTEX_BUFFER_VIEW]) -> bool {
+        if self.vertex.get(..views.len()) == Some(views) {
+            return false;
+        }
+        if self.vertex.len() < views.len() {
+            self.vertex.resize(views.len(), D3D12_VERTEX_BUFFER_VIEW::default());
+        }
+        // Setting a prefix leaves higher slots intact on the command list.
+        self.vertex[..views.len()].copy_from_slice(views);
+        true
+    }
+
+    fn index_changed(&mut self, view: D3D12_INDEX_BUFFER_VIEW) -> bool {
+        self.index.replace(view) != Some(view)
+    }
+}
 #[cfg(test)]
 mod names_the_same_tests {
     use super::{OWED, names_the_same, sized_for};
@@ -2441,6 +2500,28 @@ mod constant_span_tests {
     use super::{State, constant_span};
 
     #[test]
+    fn split_dispatch_keeps_the_known_constant_block_after_restoring_zero() {
+        let mut state = State::default();
+        let words = [63, 0, 55];
+        state.bind_root_if_changed(true, 1, || {});
+        assert_eq!(state.sent.update_constants(true, 0, &words), 0..3);
+
+        let parts = [0, crate::indirect::PART, 2 * crate::indirect::PART, 0];
+        let writes: Vec<_> = parts
+            .into_iter()
+            .filter(|&value| state.sent.update_compute_word(0, 1, value))
+            .collect();
+        assert_eq!(writes, parts[1..]);
+        assert_eq!(state.sent.update_constants(true, 0, &words), 0..0);
+        println!("split and next bind: {} -> {} constant writes", parts.len() + 1, writes.len());
+
+        state.bind_root_if_changed(true, 2, || {});
+        assert!(state.sent.update_compute_word(0, 1, 0));
+        assert!(state.sent.update_compute_word(0, 1, 0));
+        assert_eq!(state.sent.update_constants(true, 0, &words), 0..3);
+    }
+
+    #[test]
     fn root_changes_and_list_reset_invalidate_cached_words() {
         let mut state = State::default();
         let a = [1, 2, 3, 4];
@@ -2456,7 +2537,7 @@ mod constant_span_tests {
         assert_eq!(state.sent.update_constants(false, 0, &b), 1..2);
         assert_eq!(state.sent.update_constants(false, 0, &b), 0..0);
 
-        // An isolated word write invalidates just its parameter.
+        // Invalidating one parameter leaves its neighbors intact.
         state.sent.forget(false, 0);
         assert_eq!(state.sent.update_constants(false, 0, &b), 0..4);
         assert_eq!(state.sent.update_constants(false, 1, &a), 0..0);
@@ -2507,6 +2588,50 @@ mod constant_span_tests {
                 assert_eq!(old, new);
             }
         }
+    }
+}
+
+#[cfg(test)]
+mod sent_input_tests {
+    use super::{D3D12_INDEX_BUFFER_VIEW, D3D12_VERTEX_BUFFER_VIEW, State};
+    use windows::Win32::Graphics::Dxgi::Common::{DXGI_FORMAT_R16_UINT, DXGI_FORMAT_R32_UINT};
+
+    #[test]
+    fn stable_refreshes_reuse_views_but_reset_rebinds_them() {
+        let mut state = State::default();
+        let vertex = D3D12_VERTEX_BUFFER_VIEW { BufferLocation: 256, SizeInBytes: 48, StrideInBytes: 16 };
+        let index = D3D12_INDEX_BUFFER_VIEW { BufferLocation: 1024, SizeInBytes: 12, Format: DXGI_FORMAT_R16_UINT };
+        let mut writes = 0;
+        for _ in 0..64 {
+            writes += usize::from(state.sent_input.vertex_changed(&[vertex]));
+            writes += usize::from(state.sent_input.index_changed(index));
+        }
+        assert_eq!(writes, 2);
+        println!("64 identical IA refreshes: 128 -> {writes} view binds");
+
+        state.reset(std::ptr::null());
+        assert!(state.sent_input.vertex_changed(&[vertex]));
+        assert!(state.sent_input.index_changed(index));
+        assert!(state.sent_input.index_changed(D3D12_INDEX_BUFFER_VIEW { Format: DXGI_FORMAT_R32_UINT, ..index }));
+    }
+
+    #[test]
+    fn vertex_prefix_updates_preserve_the_tail_and_clear_unknown_slots() {
+        let mut state = State::default();
+        let a = D3D12_VERTEX_BUFFER_VIEW { BufferLocation: 256, SizeInBytes: 48, StrideInBytes: 16 };
+        let b = D3D12_VERTEX_BUFFER_VIEW { StrideInBytes: 8, ..a };
+        let null_view = D3D12_VERTEX_BUFFER_VIEW::default();
+
+        assert!(!state.sent_input.vertex_changed(&[]));
+        assert!(state.sent_input.vertex_changed(&[a, b]));
+        assert!(!state.sent_input.vertex_changed(&[a]));
+        assert!(state.sent_input.vertex_changed(&[null_view]));
+        assert!(!state.sent_input.vertex_changed(&[null_view, b]));
+        assert!(state.sent_input.vertex_changed(&[null_view, b, null_view]));
+
+        // The rectangle expansion can directly replace vertex slots.
+        state.sent_input.vertex.clear();
+        assert!(state.sent_input.vertex_changed(&[null_view, b, null_view]));
     }
 }
 
@@ -2659,6 +2784,7 @@ impl State {
             memo,
             input_vertex,
             input_index,
+            sent_input,
             input_copies,
             recycled_clean,
         } = self;
@@ -2730,6 +2856,7 @@ impl State {
         memo.clear();
         *input_vertex = None;
         *input_index = None;
+        sent_input.clear();
         input_copies.reuse();
         *recycled_clean = false;
     }
@@ -3214,6 +3341,7 @@ impl State {
         self.host_heaps = [0; 2];
         self.input_vertex = None;
         self.input_index = None;
+        self.sent_input.clear();
         if self.targets_set {
             self.targets_viewed(list);
         } else {
@@ -3482,10 +3610,15 @@ impl State {
                 };
                 self.input_copies.push((false, shadow, v.address, u64::from(v.size)));
             }
-            // SAFETY: an open list; the views name live host buffers.
-            unsafe {
-                if count > 0 {
-                    l.IASetVertexBuffers(0, Some(&views[..count]));
+            let views = &views[..count];
+            if self.sent_input.vertex_changed(views) {
+                // SAFETY: an open list; the views name live host buffers.
+                unsafe { l.IASetVertexBuffers(0, Some(views)) };
+            } else {
+                if !views.is_empty() {
+                    crate::cardzones::sample::saved(crate::cardzones::sample::Saved::Vertex);
+                    #[cfg(feature = "diagnostics")]
+                    INPUT_REBINDS_SAVED[0].fetch_add(1, Ordering::Relaxed);
                 }
             }
             if whole {
@@ -3505,8 +3638,14 @@ impl State {
                 SizeInBytes: v.size,
                 Format: DXGI_FORMAT(v.format as i32),
             };
-            // SAFETY: an open list; the view names a live host buffer.
-            unsafe { l.IASetIndexBuffer(Some(&view)) };
+            if self.sent_input.index_changed(view) {
+                // SAFETY: an open list; the view names a live host buffer.
+                unsafe { l.IASetIndexBuffer(Some(&view)) };
+            } else {
+                crate::cardzones::sample::saved(crate::cardzones::sample::Saved::Index);
+                #[cfg(feature = "diagnostics")]
+                INPUT_REBINDS_SAVED[1].fetch_add(1, Ordering::Relaxed);
+            }
             self.input_copies.push((true, shadow, v.address, u64::from(v.size)));
             self.input_index = Some(index_key);
         }
@@ -4572,13 +4711,12 @@ impl State {
                 unsafe {
                     let mut base = 0;
                     while base < x {
-                        list.list.SetComputeRoot32BitConstant(param, base, dword);
+                        self.sent.compute_word(list, param, dword, base);
                         list.list.Dispatch((x - base).min(crate::indirect::PART), y, z);
                         base += crate::indirect::PART;
                     }
-                    list.list.SetComputeRoot32BitConstant(param, 0, dword);
+                    self.sent.compute_word(list, param, dword, 0);
                 }
-                self.sent.forget(true, param);
             }
             // SAFETY: an open list with everything set.
             _ => unsafe { list.list.Dispatch(x, y, z) },
@@ -6748,6 +6886,7 @@ impl State {
         if rects {
             // (the expansion set vertex buffers of its own on the host list)
             self.input_vertex = None;
+            self.sent_input.vertex.clear();
         }
         if ran {
             // Rectangles were expanded into their own vertex buffers.
@@ -7295,12 +7434,11 @@ impl State {
         unsafe {
             if let Some((param, dword)) = parts {
                 for part in 0..crate::indirect::SPLIT {
-                    list.list.SetComputeRoot32BitConstant(param, part * crate::indirect::PART, dword);
+                    self.sent.compute_word(list, param, dword, part * crate::indirect::PART);
                     let at = at + u64::from(part) * crate::indirect::PART_BYTES;
                     list.list.ExecuteIndirect(&signature, 1, bounded, at, None, 0);
                 }
-                list.list.SetComputeRoot32BitConstant(param, 0, dword);
-                self.sent.forget(true, param);
+                self.sent.compute_word(list, param, dword, 0);
             } else {
                 list.list.ExecuteIndirect(
                     &signature,

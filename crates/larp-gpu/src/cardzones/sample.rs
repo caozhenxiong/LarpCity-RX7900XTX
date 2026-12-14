@@ -1,4 +1,4 @@
-//! Optional title-list compute sample, separate from continuous queue timing.
+//! Optional title-list sample, separate from continuous queue timing.
 //! One burst after warm-up, with an upper bound on waiting for a busy scene.
 use super::{FULL, SUMS};
 use std::sync::OnceLock;
@@ -7,11 +7,29 @@ use std::sync::atomic::{AtomicBool, Ordering};
 const EARLY: u8 = 10;
 const LATEST: u8 = 14;
 const SAMPLE: u8 = 4;
+const OPT06: (u8, u8) = (16, 32);
+const MAX_REPORTS: u8 = 8;
+const STREAK: u8 = 3;
+
+mod capture;
+pub(crate) use capture::{Saved, clock, saved};
+pub(super) use capture::{allocation_failed, extra_pages};
+
+#[inline(always)]
+pub(crate) fn paged() -> bool {
+    mode() == Some(OPT06)
+}
+
+pub(crate) fn tag() -> &'static str {
+    if paged() { "Opt06" } else { "Opt05" }
+}
 static ACTIVE: AtomicBool = AtomicBool::new(false);
 
 fn schedule(value: &str) -> Option<(u8, u8)> {
     let v = value.trim();
-    if v.eq_ignore_ascii_case("opt05") {
+    if v.eq_ignore_ascii_case("opt06") {
+        Some(OPT06)
+    } else if v.eq_ignore_ascii_case("opt05") {
         Some((EARLY, LATEST))
     } else if v.eq_ignore_ascii_case("opt04") {
         Some((46, 46))
@@ -48,6 +66,9 @@ struct Run {
     light: u8,
     started: bool,
     sampled: u8,
+    streak: u8,
+    heavy: u8,
+    done: bool,
 }
 
 #[derive(Debug, PartialEq)]
@@ -60,16 +81,19 @@ enum Step {
 
 // A presenter (including its frame meter) may be replaced on a window
 // change. Keep a single sampling schedule for the entire process.
-pub(crate) fn after_report(draws: f64, frames: f64) {
+pub(crate) fn after_report(draws: f64, frames: f64, transition: bool) {
     if requested() {
         static RUN: std::sync::Mutex<Run> = std::sync::Mutex::new(Run {
             light: 0,
             started: false,
             sampled: 0,
+            streak: 0,
+            heavy: 0,
+            done: false,
         });
         RUN.lock()
             .unwrap_or_else(|e| e.into_inner())
-            .report(draws, frames);
+            .report(draws, frames, transition);
     }
 }
 
@@ -84,37 +108,50 @@ pub(super) fn complete_zones(len: usize, cap: usize) -> usize {
 
 impl Run {
     fn step(&mut self, draws: f64, (early, latest): (u8, u8)) -> Step {
+        if self.done {
+            return Step::Idle;
+        }
+        let n = draws.round_ties_even();
+        let heavy = n.is_finite() && n >= 9_000.0;
+        let adaptive = (early, latest) == OPT06;
         if !self.started {
-            let n = draws.round_ties_even();
+            self.streak = if heavy { self.streak + 1 } else { 0 };
             if n.is_finite() && n >= 5_000.0 {
                 self.light += 1;
-                if self.light >= latest || (self.light >= early && n >= 9_000.0) {
+                let ready = if adaptive {
+                    self.streak >= STREAK
+                } else {
+                    heavy
+                };
+                if self.light >= latest || (self.light >= early && ready) {
                     self.started = true;
                     return Step::Begin;
                 }
             }
             return Step::Idle;
         }
-        if self.sampled == SAMPLE {
-            return Step::Idle;
-        }
         self.sampled += 1;
-        if self.sampled == SAMPLE {
-            Step::Finish
+        self.heavy += u8::from(heavy);
+        self.done = if adaptive {
+            self.heavy >= SAMPLE || self.sampled >= MAX_REPORTS
         } else {
-            Step::Read
-        }
+            self.sampled >= SAMPLE
+        };
+        if self.done { Step::Finish } else { Step::Read }
     }
 
-    fn report(&mut self, draws: f64, frames: f64) {
+    fn report(&mut self, draws: f64, frames: f64, transition: bool) {
         let Some(schedule) = mode() else { return };
-        let step = self.step(draws, schedule);
+        let step = self.step(if transition { 0.0 } else { draws }, schedule);
         match step {
             Step::Idle => return,
             Step::Begin => {
                 tracing::info!(
-                    "Opt05 GPU sample begin (after {} gameplay windows, draws={draws:.0}, duration={SAMPLE} reports)",
-                    self.light
+                    "{} GPU sample begin after={} draws={draws:.0} streak={} max_reports={}",
+                    tag(),
+                    self.light,
+                    self.streak,
+                    if paged() { MAX_REPORTS } else { SAMPLE }
                 );
                 ACTIVE.store(true, Ordering::Relaxed);
                 return;
@@ -125,6 +162,17 @@ impl Run {
         // Only title lists. No inter-list gaps, extra copies, queue joins
         // or waits for GPU completion. Windows near a boundary are partial.
         let missed = FULL.swap(0, Ordering::Relaxed);
+        if paged() {
+            capture::emit(self.sampled, frames, draws, transition, missed);
+            if step == Step::Finish {
+                tracing::info!(
+                    "Opt06 GPU sample end windows={} heavy={}",
+                    self.sampled,
+                    self.heavy
+                );
+            }
+            return;
+        }
         let mut reported = false;
         for (queue, slot) in SUMS.iter().enumerate() {
             let Some(sums) = slot.lock().unwrap_or_else(|e| e.into_inner()).take() else {
@@ -220,8 +268,42 @@ mod tests {
     }
 
     #[test]
+    fn adaptive_burst_rejects_spikes_and_counts_only_actual_heavy_windows() {
+        let mut run = Run::default();
+        let mode = schedule("opt06").unwrap();
+        for _ in 0..8 {
+            assert_eq!(run.step(10_000.0, mode), Step::Idle);
+            assert_eq!(run.step(8_000.0, mode), Step::Idle);
+        }
+        for d in [9_001., 9_002., 0., 9_103., 9_104.] {
+            assert_eq!(run.step(d, mode), Step::Idle);
+        }
+        assert_eq!(run.step(9_105., mode), Step::Begin);
+        for d in [9_100., 8_000., 9_100., 0., 10_000.] {
+            assert_eq!(run.step(d, mode), Step::Read);
+        }
+        assert_eq!(run.step(9_100., mode), Step::Finish);
+        assert_eq!((run.sampled, run.heavy), (6, 4));
+        assert_eq!(run.step(10_000., mode), Step::Idle);
+    }
+
+    #[test]
+    fn bounded_if_scene_changes() {
+        let mut run = Run::default();
+        for _ in 0..OPT06.0 {
+            run.step(9_000., OPT06);
+        }
+        assert!(run.started);
+        for _ in 1..MAX_REPORTS {
+            assert_eq!(run.step(5_000., OPT06), Step::Read);
+        }
+        assert_eq!(run.step(0., OPT06), Step::Finish);
+        assert_eq!(run.heavy, 0);
+    }
+
+    #[test]
     fn no_menu_trigger_and_no_indefinite_wait_for_busy_scenes() {
-        for key in ["opt04", "opt05"] {
+        for key in ["opt04", "opt05", "opt06"] {
             let mode = schedule(key).unwrap();
             let mut run = Run::default();
             for _ in 0..100 {
@@ -250,7 +332,7 @@ fn opt05_sample_on_real_list() {
     assert!(quiet.zones.marks().stamps.is_none());
     quiet.close();
     for _ in 0..EARLY {
-        after_report(9000.0, 140.0);
+        after_report(9000.0, 140.0, false);
     }
     assert!(active() && !times());
     // SAFETY: plain device object creation.
@@ -272,12 +354,101 @@ fn opt05_sample_on_real_list() {
             SUMS[GRAPHICS].lock().unwrap().as_ref().unwrap()["compute test"].stretches,
             1
         );
-        after_report(9000.0, 140.0);
+        after_report(9000.0, 140.0, false);
         assert!(SUMS[GRAPHICS].lock().unwrap().is_none());
         assert_eq!(active(), i < SAMPLE);
         list.zones.reset();
         assert!(list.zones.marks().marks.is_empty());
     }
+    let done = host.new_list().unwrap();
+    own(&done, "compute quiet");
+    assert!(done.zones.marks().stamps.is_none());
+    done.close();
+}
+
+#[test]
+#[ignore = "run alone with LARP_CARD_TIMES=opt06 and D3D12"]
+fn opt06_sample_on_real_list() {
+    use super::{MAX_PAGES, PAGE, Sending, draws_by_pipeline, landed, mark, own, times};
+    use crate::queues::GRAPHICS;
+    use std::borrow::Cow;
+    use windows::Win32::Graphics::Direct3D12::{D3D12_FENCE_FLAG_NONE, ID3D12Fence};
+    larp_core::logging::init();
+    assert!(requested() && paged() && !times() && !active() && !draws_by_pipeline());
+    let host = crate::host::host().expect("D3D12 device");
+    let quiet = host.new_list().unwrap();
+    own(&quiet, "compute quiet");
+    assert!(quiet.zones.marks().stamps.is_none());
+    quiet.close();
+    for _ in 0..OPT06.0 {
+        after_report(9100.0, 140.0, false);
+    }
+    assert!(active() && draws_by_pipeline() && !times());
+    // SAFETY: plain device object creation.
+    let fence: ID3D12Fence = unsafe { host.device.CreateFence(0, D3D12_FENCE_FLAG_NONE).unwrap() };
+    for (i, n) in [PAGE, PAGE + 1, 12_000, MAX_PAGES * PAGE]
+        .into_iter()
+        .enumerate()
+    {
+        let value = i as u64 + 1;
+        let list = host.new_list().unwrap();
+        for j in 0..n {
+            let label = if j % 2 == 0 {
+                "compute a1b2c3d4"
+            } else {
+                "draws: vertex 1234 + pixel abcd"
+            };
+            mark(&list, 2 + 2 * (j % 2) as u64, || Cow::Borrowed(label));
+        }
+        {
+            let mut m = list.zones.marks();
+            assert_eq!(m.marks.len(), n);
+            assert_eq!(m.extra.len(), (n - 1) / PAGE);
+            assert!(!m.cut);
+            if n == MAX_PAGES * PAGE {
+                assert!(m.reserve_mark().is_none());
+            }
+        }
+        list.close();
+        host.run_own(&list.list, &fence, value).unwrap();
+        let until = std::time::Instant::now() + std::time::Duration::from_secs(15);
+        // SAFETY: the fence outlives this loop and is signalled after the list.
+        while unsafe { fence.GetCompletedValue() } < value {
+            assert!(std::time::Instant::now() < until);
+            std::thread::sleep(std::time::Duration::from_millis(1));
+        }
+        landed(GRAPHICS, &list, Sending::default());
+        assert_eq!(FULL.load(Ordering::Relaxed), 0);
+        {
+            let m = list.zones.marks();
+            let data = SUMS[GRAPHICS].lock().unwrap();
+            let data = data.as_ref().unwrap();
+            assert_eq!(data["compute a1b2c3d4"].stretches, n.div_ceil(2) as u64);
+            assert_eq!(
+                data["draws: vertex 1234 + pixel abcd"].stretches,
+                (n / 2) as u64
+            );
+            // SAFETY: these slots have resolved, the queue fence has passed.
+            let first = unsafe { *m.page(0).at };
+            let last = unsafe { *m.page((n - 1) / PAGE).at.add((n - 1) % PAGE + 1) };
+            let elapsed: u64 = data.values().map(|s| s.ticks).sum();
+            assert!(last > first);
+            assert_eq!(elapsed, last - first, "no gaps or overlaps across pages");
+            println!(
+                "Opt06 verified {n} marks, {} pages, {elapsed} ticks",
+                m.extra.len() + 1
+            );
+        }
+        saved(Saved::Vertex);
+        saved(Saved::Signal);
+        clock(140.0, [0.0; 6]);
+        after_report(9100.0, 140.0, false);
+        assert!(SUMS[GRAPHICS].lock().unwrap().is_none());
+        assert_eq!(active(), value < SAMPLE as u64);
+        list.zones.reset();
+        assert!(list.zones.marks().marks.is_empty());
+    }
+    assert!(!draws_by_pipeline());
     let done = host.new_list().unwrap();
     own(&done, "compute quiet");
     assert!(done.zones.marks().stamps.is_none());

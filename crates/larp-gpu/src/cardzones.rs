@@ -130,7 +130,7 @@ pub(crate) fn times() -> bool {
     *ON.get_or_init(|| !sample::selected() && larp_core::switch::on("LARP_CARD_TIMES"))
 }
 
-/// Continuous recording. Opt05 takes a short sample on title lists only.
+/// Continuous recording. Short samples only instrument title lists.
 #[inline(always)]
 fn on() -> bool {
     larp_tracy::ON || times()
@@ -139,7 +139,7 @@ fn on() -> bool {
 /// Whether a draw is marked by its pipeline and not by its targets.
 #[inline(always)]
 pub(crate) fn draws_by_pipeline() -> bool {
-    times()
+    times() || (sample::active() && sample::paged())
 }
 
 /// Marks a list keeps: one timestamp each and one at the close. By
@@ -199,6 +199,9 @@ struct Mark {
 #[derive(Default)]
 struct Marks {
     stamps: Option<Stamps>,
+    // Retain paged query storage with the owning command list.
+    extra: Vec<Stamps>,
+    cut: bool,
     /// Mark `i` is at timestamp `i`.
     marks: Vec<Mark>,
     /// Whether this recording takes timestamps: a profiler was connected
@@ -237,6 +240,7 @@ impl OnList {
         self.key.store(0, Ordering::Relaxed);
         let mut m = self.marks();
         m.marks.clear();
+        m.cut = false;
         (m.on, m.closed, m.probed) = (false, 0, false);
     }
 }
@@ -283,6 +287,40 @@ fn stamps(count: u32) -> Option<Stamps> {
     Some(Stamps { heap: heap?, back: back?, at: at.cast(), count })
 }
 
+// A page can hold PAGE marks and a close. On intermediate pages the
+// first stamp of the next page ends the final stretch instead.
+const PAGE: usize = 4095;
+const MAX_PAGES: usize = 8;
+
+impl Marks {
+    fn page(&self, index: usize) -> &Stamps {
+        if index == 0 { self.stamps.as_ref().unwrap() } else { &self.extra[index - 1] }
+    }
+
+    fn reserve_mark(&mut self) -> Option<(&Stamps, u32)> {
+        let n = self.marks.len();
+        if sample::paged() {
+            let page = n / PAGE;
+            if page >= MAX_PAGES {
+                return None;
+            }
+            if page == 0 && self.stamps.is_none() {
+                self.stamps = Some(stamps(PAGE as u32 + 1)?);
+            } else if page > self.extra.len() {
+                self.extra.push(stamps(PAGE as u32 + 1)?);
+            }
+            return Some((self.page(page), (n % PAGE) as u32));
+        }
+        if n >= limit() {
+            return None;
+        }
+        if self.stamps.is_none() {
+            self.stamps = Some(stamps(limit() as u32 + 2)?);
+        }
+        Some((self.stamps.as_ref()?, n as u32))
+    }
+}
+
 /// Before work of kind `what` (not 0) is recorded into `list`: a mark
 /// named by `name` if the last one was for another kind or under another
 /// phase of the title's.
@@ -316,23 +354,25 @@ fn marked(
     let mut m = zones.marks();
     if m.marks.is_empty() {
         m.on = times() || sample::active() || larp_tracy::connected();
-        if m.on && m.stamps.is_none() {
-            m.stamps = stamps(limit() as u32 + 2);
-            m.on = m.stamps.is_some();
-        }
     }
     if !m.on {
         return;
     }
-    if m.marks.len() == limit() {
+    if m.cut {
         FULL.fetch_add(1, Ordering::Relaxed);
         return;
     }
-    let at = m.marks.len() as u32;
-    if let Some(stamps) = &m.stamps {
-        // SAFETY: an open list and its own heap.
-        unsafe { list.EndQuery(&stamps.heap, D3D12_QUERY_TYPE_TIMESTAMP, at) };
-    }
+    let Some((page, at)) = m.reserve_mark() else {
+        // Do not retry an allocation that failed on every draw.
+        m.cut = true;
+        FULL.fetch_add(1, Ordering::Relaxed);
+        if sample::paged() && m.marks.len() < PAGE * MAX_PAGES {
+            sample::allocation_failed();
+        }
+        return;
+    };
+    // SAFETY: an open list and its own heap, with a slot reserved for close.
+    unsafe { list.EndQuery(&page.heap, D3D12_QUERY_TYPE_TIMESTAMP, at) };
     m.marks.push(Mark { scope, name });
 }
 
@@ -356,6 +396,22 @@ fn close_on(list: &ID3D12GraphicsCommandList, zones: &OnList) {
     let Some(stamps) = &m.stamps else {
         return;
     };
+    if sample::paged() && count as usize > PAGE {
+        let last = (count as usize - 1) / PAGE;
+        let tail = count - (last * PAGE) as u32;
+        // SAFETY: every resolved slot has an EndQuery. Exactly one close
+        // precedes all resolves, even on an exact page boundary.
+        unsafe {
+            list.EndQuery(&m.page(last).heap, D3D12_QUERY_TYPE_TIMESTAMP, tail);
+            for index in 0..=last {
+                let page = m.page(index);
+                let used = if index == last { tail + 1 } else { PAGE as u32 };
+                list.ResolveQueryData(&page.heap, D3D12_QUERY_TYPE_TIMESTAMP, 0, used, &page.back, 0);
+            }
+        }
+        (m.closed, m.probed) = (count as usize + 1, false);
+        return;
+    }
     // One close in so many measures what the read-back takes: the same
     // read-back first, into the buffer's second half, and a timestamp
     // behind it. The read-back that counts then takes that timestamp too.
@@ -752,6 +808,32 @@ fn landed_on(queue: usize, zones: &OnList, sent: Sending) {
     let Some(stamps) = m.stamps.as_ref().filter(|_| m.closed == m.marks.len() + 1) else {
         return;
     };
+    if sample::paged() {
+        if !sample::active() || m.marks.is_empty() {
+            return;
+        }
+        let last = (m.marks.len() - 1) / PAGE;
+        let n = m.marks.len() - usize::from(m.cut);
+        let part = |index: usize| {
+            let page = m.page(index);
+            let used = if index == last { m.closed - index * PAGE } else { PAGE };
+            assert!(used <= page.count as usize);
+            // SAFETY: the fence has landed. close_on resolved exactly
+            // these populated slots into this still-mapped resource.
+            unsafe { std::slice::from_raw_parts(page.at, used) }
+        };
+        if last == 0 {
+            sum(queue, &m.marks[..n], part(0));
+        } else {
+            let mut ticks = Vec::with_capacity(m.closed);
+            for i in 0..=last {
+                ticks.extend_from_slice(part(i));
+            }
+            sum(queue, &m.marks[..n], &ticks);
+            sample::extra_pages(last);
+        }
+        return;
+    }
     // SAFETY: the mapped buffer the list's run copied `closed` timestamps
     // into; the run is over.
     let t = unsafe { std::slice::from_raw_parts(stamps.at, m.closed + usize::from(m.probed)) };

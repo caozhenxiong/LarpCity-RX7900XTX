@@ -77,8 +77,8 @@ pub(crate) struct Host {
     /// The same values once their signals are on the queues, for threads
     /// that do not hold the submission lock (the relay's fetch).
     signalled: [std::sync::atomic::AtomicU64; 2],
-    /// Per queue, the value of the other queue's fence it was told to wait
-    /// for last ([`Host::order`]); held while a wait is put on a queue, so
+    /// Per queue, the value of the other queue's fence it waits for or
+    /// has observed completed ([`Host::order`]); held while a wait is put on a queue, so
     /// that what any thread sends after it is behind it.
     waited: Mutex<[u64; 2]>,
     /// Per host queue, the other queue's fence value the title's waits put
@@ -645,6 +645,9 @@ impl Spans {
 }
 
 mod copy_stream;
+mod sync_plan;
+
+use sync_plan::{furthest_wait, queue_wait, signal_group_boundaries};
 
 #[derive(Default)]
 struct GenSpans {
@@ -2329,6 +2332,9 @@ fn card_clock_line(frames: f64, ms: f64) -> Option<f64> {
         CARD_CLOCK_US.each_ref().map(|c| c.swap(0, Ordering::Relaxed) as f64 / 1000.0 / frames);
     if !CARD_CLOCK_WATCHED.iter().all(|w| w.load(Ordering::Relaxed)) {
         return None;
+    }
+    if crate::cardzones::sample::active() {
+        crate::cardzones::sample::clock(frames, [idle, behind, stood, both, graphics, compute]);
     }
     let busy = if ms > 0.0 { (100.0 * (1.0 - idle / ms)).clamp(0.0, 100.0) } else { 0.0 };
     tracing::debug!(
@@ -8677,7 +8683,7 @@ impl Host {
     /// CPU submission preparation. Called under the submission lock, as
     /// [`Host::copy_send`] is.
     fn signal_copies(&self) {
-        if COPIES_UNSIGNALLED.swap(false, Ordering::Relaxed) {
+        if COPIES_UNSIGNALLED.load(Ordering::Relaxed) && COPIES_UNSIGNALLED.swap(false, Ordering::Relaxed) {
             let value = self.copy_sent.load(Ordering::Acquire) + 1;
             // SAFETY: our queue and its fence.
             if let Err(e) = unsafe { self.copy_queue.Signal(&self.copy_fence, value) } {
@@ -10409,17 +10415,24 @@ impl Host {
     /// lock of [`Host::waited`], so that whatever any thread sends to the
     /// queue after it returns is behind the wait.
     fn order(&self, queue: usize, value: u64, why: usize) -> bool {
-        let mut waited = self.waited.lock().unwrap_or_else(|e| e.into_inner());
-        // SAFETY: a plain query.
-        if value <= waited[queue] || unsafe { self.fences[crate::queues::other(queue)].GetCompletedValue() } >= value {
+        if value == 0 {
             return false;
         }
-        // SAFETY: our queue and the other queue's fence, at a value whose
-        // signal is on that queue.
-        if let Err(e) = unsafe { self.queues[queue].Wait(&self.fences[crate::queues::other(queue)], value) } {
-            fail(format_args!("a host queue could not be told to wait for the other ({e})"));
+        let mut waited = self.waited.lock().unwrap_or_else(|e| e.into_inner());
+        let fence = &self.fences[crate::queues::other(queue)];
+        match queue_wait(
+            &mut waited[queue],
+            value,
+            // SAFETY: a plain query.
+            || unsafe { fence.GetCompletedValue() },
+            // SAFETY: our queue and the other queue's fence, at a value
+            // whose signal is on that queue.
+            || unsafe { self.queues[queue].Wait(fence, value) },
+        ) {
+            Ok(false) => return false,
+            Ok(true) => {}
+            Err(e) => fail(format_args!("a host queue could not be told to wait for the other ({e})")),
         }
-        waited[queue] = value;
         crate::queues::waited(queue, why);
         crate::cardzones::behind(queue, crate::cardzones::WAIT_OTHER);
         // For the card's clock: the queue stands at this wait once what
@@ -10575,7 +10588,8 @@ impl Host {
     /// in `lists`, rising, each below its length) go to the queue with the
     /// fence signalled behind them, then the rest as `send_lists` sends
     /// them. The fence values behind the groups that `ends` closes, in
-    /// order, and the value behind the last. A group's signal is reached
+    /// order, and the value behind the last. Guest groups with the same
+    /// host boundary share a signal. A group's signal is reached
     /// once the card has run everything sent to the queue up to it: the
     /// mark from which a bottom-of-pipe write at the end of its last list
     /// counts ([`late_met`]).
@@ -10586,16 +10600,16 @@ impl Host {
         lists: &[Option<ID3D12CommandList>],
         ends: &[usize],
     ) -> windows::core::Result<(Vec<u64>, u64)> {
-        let mut marks = Vec::with_capacity(ends.len());
-        let mut start = 0;
-        for &end in ends {
-            crate::cardzones::sending(self, queue);
-            // SAFETY: closed lists and our queue.
-            unsafe { self.queues[queue].ExecuteCommandLists(&lists[start..end]) };
-            marks.push(self.signal(submitted, queue)?);
+        let (marks, start) = signal_group_boundaries(ends, |start, end| {
+            if start < end {
+                crate::cardzones::sending(self, queue);
+                // SAFETY: closed lists and our queue.
+                unsafe { self.queues[queue].ExecuteCommandLists(&lists[start..end]) };
+            }
+            let value = self.signal(submitted, queue)?;
             crate::queues::marked(queue);
-            start = end;
-        }
+            Ok::<_, windows::core::Error>(value)
+        })?;
         let last = self.send_lists(submitted, queue, &lists[start..])?;
         Ok((marks, last))
     }
@@ -10619,6 +10633,9 @@ impl Host {
     /// so far ([`Host::order`]). `None` if there are none.
     fn flights<R>(&self, of: usize, floor: u64, f: impl FnOnce(&[(u64, Option<&Touch>)], u64) -> R) -> Option<R> {
         let latest = self.signalled[of].load(Ordering::Acquire);
+        if latest <= floor {
+            return None;
+        }
         let waited = self.waited.lock().unwrap_or_else(|e| e.into_inner())[crate::queues::other(of)];
         // SAFETY: a plain query.
         let done = unsafe { self.fences[of].GetCompletedValue() };
@@ -10651,9 +10668,9 @@ impl Host {
     fn graphics_send(&self, kind: usize, touches: impl Fn(&Touch) -> bool) {
         self.sends_made.store(true, Ordering::Relaxed);
         let decided = self.flights(crate::queues::COMPUTE, 0, |flights, waited| {
-            let live: Vec<_> = flights.iter().filter(|f| f.0 > waited).collect();
-            let latest = live.last()?.0;
-            Some((latest, live.iter().any(|(_, t)| t.is_none_or(&touches))))
+            let mut live = flights.iter().filter(|f| f.0 > waited);
+            let latest = flights.last()?.0;
+            (latest > waited).then(|| (latest, live.any(|(_, t)| t.is_none_or(&touches))))
         });
         if let Some(Some((latest, named))) = decided {
             let why = if named { crate::queues::WHY_SEND } else { crate::queues::WHY_UNTOLD };
@@ -10779,10 +10796,14 @@ impl Host {
         else {
             return;
         };
-        self.order(GRAPHICS, shared, crate::queues::WHY_SHARED);
-        if let Some((latest, found)) = untold {
-            let waited = self.order(GRAPHICS, latest, crate::queues::WHY_UNTOLD);
-            crate::queues::untold_textures(GRAPHICS, found, waited);
+        let mut need = (shared, crate::queues::WHY_SHARED);
+        if let Some((latest, _)) = untold {
+            crate::cardzones::sample::saved(crate::cardzones::sample::Saved::OrderCheck);
+            need = furthest_wait(need, (latest, crate::queues::WHY_UNTOLD));
+        }
+        let waited = self.order(GRAPHICS, need.0, need.1);
+        if let Some((_, found)) = untold {
+            crate::queues::untold_textures(GRAPHICS, found, waited && need.1 == crate::queues::WHY_UNTOLD);
         }
     }
 
@@ -11168,9 +11189,6 @@ impl Host {
         // ([`Host::graphics_send`], [`Host::graphics_lists`]). Compute
         // lists go behind the graphics queue's work they need, and no more
         // ([`Host::compute_lists`]).
-        if queue == crate::queues::GRAPHICS {
-            self.order(crate::queues::GRAPHICS, after[crate::queues::COMPUTE], crate::queues::WHY_TITLE);
-        }
         let floor = self.title_ordered(queue, after);
         crate::queues::submitted(queue);
         // A title list with a wait for earlier work (its setup lists): the
@@ -11185,8 +11203,13 @@ impl Host {
                 crate::queues::repeated(queue, repeat.syncs, repeat.worked);
             }
         }
-        if setup && queue == crate::queues::GRAPHICS {
-            self.order(crate::queues::GRAPHICS, submitted[crate::queues::COMPUTE], crate::queues::WHY_SETUP);
+        if queue == crate::queues::GRAPHICS {
+            let mut need = (after[crate::queues::COMPUTE], crate::queues::WHY_TITLE);
+            if setup {
+                crate::cardzones::sample::saved(crate::cardzones::sample::Saved::OrderCheck);
+                need = furthest_wait(need, (submitted[crate::queues::COMPUTE], crate::queues::WHY_SETUP));
+            }
+            self.order(crate::queues::GRAPHICS, need.0, need.1);
         }
         // Uploads into title texture objects at the title's events
         // (`crate::texevents`, the video planes): on the queue ahead of
@@ -15020,7 +15043,7 @@ impl Meter {
         let mut times = std::mem::take(&mut self.intervals);
         if crate::cardzones::sample::requested() {
             // The existing samples, in order. No per-frame I/O or new timer.
-            tracing::info!("Opt05 present_us {times:?}");
+            tracing::info!("{} present_us {times:?}", crate::cardzones::sample::tag());
         }
         if times.len() >= 2 {
             let mut steps: Vec<u32> = times.windows(2).map(|w| w[0].abs_diff(w[1])).collect();
@@ -15247,6 +15270,10 @@ impl Meter {
             // Counts taken only here span the frames since the last logged
             // line, not the last second's `frames`.
             let line_frames = std::mem::take(&mut self.line_frames) as f64;
+            // A loading transition is neither a valid warmup window nor
+            // evidence of sustained load. Keep its actual frame times in the log.
+            let transition = crate::cardzones::sample::paged()
+                && self.intervals.iter().any(|&us| us >= 500_000);
             self.intervals_line();
             #[cfg(feature = "diagnostics")]
             crate::descriptor::makings_line();
@@ -15373,7 +15400,7 @@ impl Meter {
             }
             crate::reflex::line();
             crate::cardzones::report();
-            crate::cardzones::sample::after_report(draws, line_frames);
+            crate::cardzones::sample::after_report(draws, line_frames, transition);
             crate::shadow::memory_line();
             crate::descriptor::fill_line();
             if let Some(report) = ON_EVERY_REPORT.get() {
