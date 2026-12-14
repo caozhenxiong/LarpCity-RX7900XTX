@@ -1,0 +1,241 @@
+<!doctype html><html lang="zh-CN"><meta charset="utf-8"><meta name="viewport" content="width=device-width, initial-scale=1"><title>Opt60 与 Opt56 实测复盘</title>
+<style>
+*{box-sizing:border-box}body{background:#f3f6f9;color:#162b3c;margin:0;font:16px/1.76 'Microsoft YaHei',system-ui,sans-serif;font-variant-numeric:tabular-nums}main{max-width:1100px;margin:24px auto;padding:0 20px}header,section{padding:24px 32px;margin-bottom:16px;border-radius:14px;background:white;border:1px solid #dce5eb}header{background:#102d3f;color:#fff}header small{color:#90d7cb}header p{color:#ebf6f5}h1,h2,h3{line-height:1.4;margin:6px 0 16px}h1{font-size:31px}h2{font-size:23px}h3{font-size:18px}p{margin:10px 0}b,strong{color:#006b62}header b{color:#92eee0}.note{color:#51687c;font-size:14px}.wrap{overflow:auto}table{border-collapse:collapse;white-space:nowrap;width:100%;font-size:15px}td,th{border-bottom:1px solid #dfe8ed;text-align:right;padding:8px 10px}th{background:#edf4f6;color:#314f60}th:first-child,td:first-child{text-align:left}a{color:#056e93}svg{width:100%;display:block;min-width:640px}svg text{font-size:13px;fill:#486476}button,select{background:#e9f1f6;color:#16374e;border:1px solid #bbd0db;border-radius:6px;padding:6px 12px;margin:4px;font:inherit;cursor:pointer}input{width:100%;accent-color:#00786d}#data{background:#eef8f6;padding:10px 14px;border-radius:8px;color:#143948}.alert{border-left:5px solid #cd6427}.alert b{color:#98360f}.focus{background:#ecf9f5}code{font-size:14px;overflow-wrap:anywhere}small{letter-spacing:.04em}.bar{display:flex;flex-wrap:wrap;align-items:center;justify-content:space-between}@media(max-width:600px){main{padding:0 8px}section,header{padding:16px}h1{font-size:24px}h2{font-size:20px}}@media print{section,header{break-inside:avoid}main{margin:0;padding:0}select,button,input{display:none}header{background:white;color:black}header p,header b,header small{color:#103948}.wrap{overflow:visible}table{font-size:12px}td,th{padding:5px}}
+</style><main>
+<header><small>2026-12-14　/　RX 7900 XTX　/　Core i5-13600KF　/　32 GB</small>
+<h1>Opt60 减轻了纹理提交负担，持续帧率仍接近 Opt56</h1>
+<p>相同 4K FSR 质量档下，平均帧率 <b>27.60 → 27.89 FPS</b>，1% Low <b>10.57 → 11.96 FPS</b>。达到或超过 100 ms 的长帧频率下降，但 33.333 ms 内完成的帧占比下降 2.84 个百分点。两次是不同路线的诊断样本，无法将全部差值归给代码。</p></header>
+<section><h2>先区分画质，再比较帧时间</h2>
+<div class="wrap"><table><thead><tr><th>样本</th><th>窗口 / 帧</th><th>秒</th><th>FPS</th><th>1% Low</th><th>P99 ms</th><th>达标率</th></tr></thead><tbody><tr><td>Opt56 质量档</td><td>64 / 9,019</td><td>326.83</td><td>27.60</td><td>10.57</td><td>56.27</td><td>35.86%</td></tr><tr><td>Opt60 含切档</td><td>75 / 10,641</td><td>383.29</td><td>27.76</td><td>8.14</td><td>55.05</td><td>36.32%</td></tr><tr class="focus"><td>Opt60 质量档</td><td>66 / 9,367</td><td>335.89</td><td>27.89</td><td>11.96</td><td>55.05</td><td>33.02%</td></tr><tr><td>Opt60 平衡档完整窗</td><td>7 / 1,078</td><td>35.67</td><td>30.22</td><td>19.52</td><td>49.48</td><td>66.05%</td></tr><tr><td>Opt56 质量档无详细采样</td><td>55 / 7,814</td><td>280.12</td><td>27.89</td><td>14.34</td><td>54.78</td><td>36.60%</td></tr><tr><td>Opt60 质量档无详细采样</td><td>59 / 8,455</td><td>299.99</td><td>28.18</td><td>14.71</td><td>54.43</td><td>34.42%</td></tr></tbody></table></div>
+<p>Opt60 在第 11 窗把 FSR 从质量切换至平衡，在第 19 窗切回。两次重建都落在本轮最慢的两帧内，分别为 1,797.633 和 1,948.213 ms。只读启动配置会漏掉这次变化，全程 1% Low 因而降至 8.14 FPS，比 Opt56 低 22.9%。</p>
+<p>按运行时实际分辨率剔除 #11–19，包含两个切换窗和七个平衡窗。质量档由 2560×1440 超分到 3840×2160，平衡档在本机为 2224×1248。质量档比较保留 #35、#55 的真实管线等待。平衡档仅 35.67 秒，无法据此测定降档收益。</p>
+<p>质量档的 ≥100 ms 长帧由 2.94 降至 1.96 次/分，≥50 ms 由 56.73 增至 57.70 次/分。把含 ≥100 ms 帧的整窗从两边同时去掉后，平均 FPS 为 28.16 和 27.91，1% Low 为 17.30 和 16.54。这一敏感性检验改变了场景构成，说明普通路段的收益仍不稳定。</p></section>
+<section><div class="bar"><h2>按窗口查看原始测量</h2><label>版本 <select id="ver"><option value="60">Opt60</option><option value="56">Opt56</option></select></label></div>
+<div class="note">横轴为日志报告编号，缺口为未入选窗口。浅黄表示切档或平衡档，蓝色标点表示完整 GPU 采样。移动鼠标或拖动滑块查看单窗。</div>
+<div id="chart" class="wrap"></div><input id="choose" type="range" min="0" value="0" aria-label="选择窗口"><div id="data" aria-live="polite"></div>
+<div class="bar"><span><button id="prev">上一窗</button><button id="next">下一窗</button></span><span><button data-no="35">#35 管线</button><button data-no="44">#44 空档</button><button data-no="54">#54 光照</button><button data-no="70">#70 余量</button></span></div>
+<p class="note">单窗约 5 秒，1% Low 通常只包含 1–2 帧，不可把各窗的 Low 相加或平均。提交余量为 Windows 系统计数器。图中不含闭窗后的分配失败。</p></section><section><h2>管线预热和纹理提前创建是否生效</h2>
+<h3>管线优先名单生效，首次使用收益还缺证据</h3>
+<p>Opt56 的三次等待为 429、719 和 696 ms。Opt60 的 19 条优先管线全部记录到驻留，包含原来卡顿的 <code>54a563…</code>、<code>ebe598…</code>、<code>55b955…</code>。三条均无首次请求记录，无法把旧的 1,844 ms 算成本轮节省。</p>
+<div class="wrap"><table><tr><th>本轮新目标</th><th>等待时间</th><th>相关帧</th><th>请求状态</th></tr>
+<tr><td>#35　7a12553b…</td><td>904 ms</td><td>929.622 ms</td><td>动态预取，首次未就绪</td></tr><tr><td>#55　54eff5bb…</td><td>522 ms</td><td>541.722 ms</td><td>未见首问标记</td></tr></table></div>
+<p>这两次均由请求线程等待其他线程，实玩新编译数为零。单次最长等待从 719 增至 904 ms。下次启动按当前日志计算可纳入这两条，优先名单增至 21 条。该名单为离线推算，尚未验证下次启动。</p>
+<p>本次启动跳过了身份不匹配的快速清单，但驱动二进制仍然复用。7,666 条从缓存创建，81,906 条已有缓存，合计 89,572 条，无缓存新建和着色器未命中均为零。建议让离线预热与诊断使用相同的配置身份，保留驱动和适配器校验。</p>
+<h3>提前创建已被真实提交采用</h3>
+<p>Opt60 实玩 75 窗采用 123,602 次，其中质量档 119,157 次。全日志含加载和收尾共预备 138,577 次，采用 138,512 次，释放未用项 65 次，结束在途计数为零。准备与使用可跨窗口。</p>
+<div class="wrap"><table><tr><th>无详细采样的重载高流送</th><th>Opt56</th><th>Opt60</th></tr>
+<tr><td>窗口数 / 帧数</td><td>6 / 795</td><td>6 / 799</td></tr>
+<tr><td>每帧绘制 / 每秒流送请求</td><td>10,262 / 3,672</td><td>9,856 / 3,817</td></tr>
+<tr><td>每帧现场首次创建</td><td>56.95</td><td>20.23</td></tr>
+<tr><td>每帧采用已预备资源</td><td>未启用</td><td>36.26</td></tr>
+<tr><td>现场首次创建 ms/帧</td><td>1.335</td><td>0.483</td></tr>
+<tr><td>Mip 命令准备 ms/帧</td><td>1.747</td><td>0.899</td></tr>
+<tr class="focus"><td>纹理提交总计 ms/帧</td><td>3.405</td><td>2.445</td></tr>
+<tr><td>提交准备 ms/帧</td><td>8.35</td><td>6.83</td></tr>
+<tr><td>平均 FPS / 1% Low</td><td>25.96 / 15.27</td><td>26.12 / 16.50</td></tr>
+<tr><td>P99 帧时间</td><td>54.78 ms</td><td>58.10 ms</td></tr></table></div>
+<p>本组 28,976 次采用，另有 16,166 次现场创建，预备覆盖约 64.2%。提交端纹理耗时降 28.2%。生产线程累计预备时间为 3.44 ms/帧，可与其他线程并行。按各窗口资源完成阶段的最大耗时取中位数，0.895 → 3.348 ms，下一步需要查生产线程排队。阶段存在嵌套，不能相加。</p></section>
+<section><h2>后半程出现两类低帧</h2>
+<p>新采样器共执行四段、八窗。#11 和 #35 为不完整窗口。#12 属于平衡档，且被采样器记为低流送重载已覆盖。质量档只有 #36、44、45、53、54 五个完整 GPU 窗，共 665 帧，没有低流送重载完整窗口。</p>
+<div class="wrap"><table><tr><th>报告</th><th>FPS</th><th>帧时间</th><th>主队列跨度</th><th>空闲估算</th><th>光照</th><th>贴花</th><th>水面</th><th>FSR</th></tr><tr><td>#36</td><td>28.20</td><td>35.46</td><td>25.83</td><td>1.44</td><td>6.75</td><td>0.50</td><td>2.44</td><td>2.55</td></tr><tr><td>#44</td><td>23.82</td><td>41.98</td><td>28.95</td><td>3.86</td><td>7.54</td><td>0.78</td><td>2.46</td><td>2.50</td></tr><tr><td>#45</td><td>25.93</td><td>38.56</td><td>29.40</td><td>0.96</td><td>7.65</td><td>0.82</td><td>2.49</td><td>2.60</td></tr><tr><td>#53</td><td>26.66</td><td>37.50</td><td>28.21</td><td>1.38</td><td>7.62</td><td>1.23</td><td>2.01</td><td>2.49</td></tr><tr><td>#54</td><td>25.68</td><td>38.94</td><td>28.95</td><td>0.97</td><td>8.05</td><td>0.94</td><td>2.45</td><td>2.58</td></tr></table></div><p class="note">时间单位均为 ms/帧。GPU 各区间存在包含或重叠，队列空闲为估算。</p>
+<p><b>场景渲染负载。</b> 同属中等绘制、高流送的 #36 和 #54 相比，帧时间增加 3.48 ms，主队列跨度增加 3.12 ms。光照增加 1.31 ms，贴花增加 0.44 ms，部分阴影也增加。水面和 FSR 各自变化不到 0.03 ms。五个质量档窗口里三个目标程序的已观测时间只覆盖光照计算约 16.7%，应扩大光照阶段分析。</p>
+<p><b>工作提交与依赖间隔。</b> #44 比 #45 慢 3.42 ms，主队列跨度还短了 0.45 ms，但双队列空闲估算多了 2.91 ms。#44 空闲估算 3.86 ms，其中仅 0.27 ms 与提交重叠，应查提交调用之间的主机工作、资源就绪和队列依赖。</p>
+<p><b>最后两分钟仍有盲区。</b> #54 后采样额度用完。#70–72 共 392 帧，平均 25.72 FPS、1% Low 13.81，约 3.25 ms/帧双队列空闲。#66、#71、#74 三个低流送重载窗均缺详细 GPU 数据。#67、#70 两窗的预备覆盖仅 5.0%，5,577 个候选有 5,234 个因预算或采样检查回退。两窗提交余量低点约 462、271 MiB。回退原因还包括预算缺失和刷新冲突。</p></section>
+<section class="alert"><h2>两项稳定性问题应单独处理</h2>
+<p><b>运行时切档。</b> 从第一次切档后到切回质量档后约两秒内 出现 39 条 GPU 缓冲区读取错误日志，Opt56 为零。日志提示 CPU 侧副本可能并非最新内容，涉及描述符和缓冲区镜像读取。记录限频，条数不代表总访问次数。应复核切档后资源重新绑定，现有证据无法确认是长帧的直接原因。</p>
+<p><b>退出时内存分配失败。</b> 最后有效窗口结束约 4 秒后，系统提交余量降至 25.5 MiB，约 0.36 秒后开始关闭窗口，随后出现 1,442 条缓冲区分配失败警告（0x8007000E）。末次采样提交余量只有 3.9 MiB，物理可用约 5,658 MiB，进程专用显存约 16,090 MiB。尽管退出码为 0，程序未能按时完成挂起。不能据此断定显存耗尽或所有低帧均由内存导致。</p>
+<p><b>下一轮建议。</b> 先保留现有预热和纹理预备，检查退出阶段仍在分配的工作，区分内存预算与刷新冲突的回退次数。GPU 采样按实际渲染档位分组，切档窗不占目标额度，给后段低流送重载留一轮。同步记录提交之间的线程等待与 GPU 资源依赖。正式计分固定画质、路线和预热名单，单独开关纹理预备做配对对照。</p></section>
+<section><h2>复核方法</h2>
+<p>取两个 Diagnose 日志中平均每帧至少 5,000 次绘制的有效实玩窗口，排除加载和不完整收尾。逐窗核实时间戳、帧数和绘制数，用 present_us 原始微秒计算。FPS 为总帧数除以总时长。1% Low 为最慢 1% 帧的平均时长倒数，数量向上取整。P99 用最近秩。达标为不超过 33,333 µs。每帧至少 9,000 次绘制为重载，请求量低于 1,500 次/秒为低流送，达到 3,000 次/秒为高流送。CPU 子集仅含无详细采样、无过渡且纹理计时完整的窗口。</p>
+<p><a href="windows-2026-12-14.csv">逐窗数据</a>　·　<a href="frames-2026-12-14.csv">逐帧耗时</a>　·　<a href="summary-2026-12-14.csv">分组汇总</a></p></section></main><script>
+const runs={
+"56":[
+{"report":9,"frames":149,"fps":29.447531,"preset":"Quality","quality":1,"full_gpu":0,"low1":19.077962,"max_ms":56.022,"texture_ms":0.823644,"idle_ms":1.008,"margin_mib":985.773,"lighting_ms":""},
+{"report":11,"frames":152,"fps":29.86592,"preset":"Quality","quality":1,"full_gpu":0,"low1":20.300241,"max_ms":50.217,"texture_ms":1.127684,"idle_ms":0.2581,"margin_mib":1347.172,"lighting_ms":""},
+{"report":12,"frames":147,"fps":28.640182,"preset":"Quality","quality":1,"full_gpu":0,"low1":20.574862,"max_ms":48.775,"texture_ms":1.163429,"idle_ms":0.2198,"margin_mib":1272.52,"lighting_ms":""},
+{"report":13,"frames":127,"fps":24.862829,"preset":"Quality","quality":1,"full_gpu":1,"low1":4.713946,"max_ms":315.394,"texture_ms":1.476717,"idle_ms":4.6633,"margin_mib":1176.711,"lighting_ms":"7.479433"},
+{"report":14,"frames":160,"fps":31.601967,"preset":"Quality","quality":1,"full_gpu":1,"low1":20.875084,"max_ms":49.65,"texture_ms":1.061169,"idle_ms":0.2773,"margin_mib":1196.664,"lighting_ms":"7.466492"},
+{"report":15,"frames":145,"fps":28.530278,"preset":"Quality","quality":1,"full_gpu":0,"low1":19.254282,"max_ms":53.804,"texture_ms":1.693628,"idle_ms":0.9485,"margin_mib":1057.168,"lighting_ms":""},
+{"report":16,"frames":149,"fps":29.357714,"preset":"Quality","quality":1,"full_gpu":0,"low1":20.136526,"max_ms":50.602,"texture_ms":0.778691,"idle_ms":0.5108,"margin_mib":1068.828,"lighting_ms":""},
+{"report":17,"frames":143,"fps":28.076524,"preset":"Quality","quality":1,"full_gpu":0,"low1":19.326286,"max_ms":53.908,"texture_ms":2.337021,"idle_ms":0.825,"margin_mib":949.117,"lighting_ms":""},
+{"report":18,"frames":130,"fps":25.400716,"preset":"Quality","quality":1,"full_gpu":0,"low1":12.578458,"max_ms":104.221,"texture_ms":3.272977,"idle_ms":1.8009,"margin_mib":839.477,"lighting_ms":""},
+{"report":19,"frames":138,"fps":26.82612,"preset":"Quality","quality":1,"full_gpu":1,"low1":15.722282,"max_ms":69.688,"texture_ms":2.728391,"idle_ms":1.4652,"margin_mib":899.797,"lighting_ms":"7.254823"},
+{"report":20,"frames":149,"fps":29.361307,"preset":"Quality","quality":1,"full_gpu":1,"low1":19.230399,"max_ms":52.498,"texture_ms":1.724678,"idle_ms":0.5972,"margin_mib":932.602,"lighting_ms":"6.865820"},
+{"report":21,"frames":154,"fps":30.47727,"preset":"Quality","quality":1,"full_gpu":0,"low1":15.072953,"max_ms":80.517,"texture_ms":1.160513,"idle_ms":0.4713,"margin_mib":1082.395,"lighting_ms":""},
+{"report":22,"frames":159,"fps":31.45446,"preset":"Quality","quality":1,"full_gpu":0,"low1":19.797472,"max_ms":50.547,"texture_ms":1.179472,"idle_ms":0.4238,"margin_mib":1101.805,"lighting_ms":""},
+{"report":23,"frames":175,"fps":34.628889,"preset":"Quality","quality":1,"full_gpu":0,"low1":21.272749,"max_ms":47.37,"texture_ms":0.831486,"idle_ms":0.4275,"margin_mib":1500.77,"lighting_ms":""},
+{"report":24,"frames":167,"fps":32.633134,"preset":"Quality","quality":1,"full_gpu":0,"low1":21.225789,"max_ms":49.498,"texture_ms":0.913251,"idle_ms":0.3095,"margin_mib":1691.109,"lighting_ms":""},
+{"report":25,"frames":147,"fps":28.772929,"preset":"Quality","quality":1,"full_gpu":0,"low1":21.498672,"max_ms":46.556,"texture_ms":0.805735,"idle_ms":0.0579,"margin_mib":1630.273,"lighting_ms":""},
+{"report":26,"frames":144,"fps":28.394834,"preset":"Quality","quality":1,"full_gpu":0,"low1":21.368663,"max_ms":47.644,"texture_ms":0.994264,"idle_ms":0.1237,"margin_mib":1564.422,"lighting_ms":""},
+{"report":27,"frames":154,"fps":30.281311,"preset":"Quality","quality":1,"full_gpu":0,"low1":19.93382,"max_ms":50.44,"texture_ms":1.202318,"idle_ms":0.2889,"margin_mib":1569.641,"lighting_ms":""},
+{"report":28,"frames":141,"fps":27.699596,"preset":"Quality","quality":1,"full_gpu":0,"low1":12.613124,"max_ms":106.479,"texture_ms":2.016972,"idle_ms":0.3102,"margin_mib":1392.016,"lighting_ms":""},
+{"report":29,"frames":147,"fps":28.896053,"preset":"Quality","quality":1,"full_gpu":0,"low1":19.725033,"max_ms":51.15,"texture_ms":2.29081,"idle_ms":0.7245,"margin_mib":1401.875,"lighting_ms":""},
+{"report":30,"frames":140,"fps":27.627984,"preset":"Quality","quality":1,"full_gpu":0,"low1":18.890022,"max_ms":52.978,"texture_ms":3.180414,"idle_ms":2.8699,"margin_mib":1438.16,"lighting_ms":""},
+{"report":31,"frames":130,"fps":25.499666,"preset":"Quality","quality":1,"full_gpu":0,"low1":11.617505,"max_ms":99.83,"texture_ms":3.203338,"idle_ms":3.9746,"margin_mib":1387.832,"lighting_ms":""},
+{"report":32,"frames":120,"fps":23.39387,"preset":"Quality","quality":1,"full_gpu":1,"low1":4.78144,"max_ms":264.087,"texture_ms":3.169042,"idle_ms":4.7577,"margin_mib":883.801,"lighting_ms":"7.164952"},
+{"report":33,"frames":141,"fps":27.30954,"preset":"Quality","quality":1,"full_gpu":1,"low1":10.313478,"max_ms":126.537,"texture_ms":1.322404,"idle_ms":1.7052,"margin_mib":1269.742,"lighting_ms":"7.069641"},
+{"report":34,"frames":137,"fps":27.03785,"preset":"Quality","quality":1,"full_gpu":0,"low1":17.381782,"max_ms":59.482,"texture_ms":1.768978,"idle_ms":1.5705,"margin_mib":1142.199,"lighting_ms":""},
+{"report":35,"frames":151,"fps":29.796208,"preset":"Quality","quality":1,"full_gpu":0,"low1":20.836806,"max_ms":49.758,"texture_ms":1.653298,"idle_ms":0.4255,"margin_mib":1145.383,"lighting_ms":""},
+{"report":36,"frames":149,"fps":29.280994,"preset":"Quality","quality":1,"full_gpu":0,"low1":19.669552,"max_ms":51.572,"texture_ms":2.066664,"idle_ms":0.1878,"margin_mib":748.129,"lighting_ms":""},
+{"report":37,"frames":135,"fps":26.716802,"preset":"Quality","quality":1,"full_gpu":0,"low1":18.895376,"max_ms":53.078,"texture_ms":3.328074,"idle_ms":1.3968,"margin_mib":522.031,"lighting_ms":""},
+{"report":38,"frames":130,"fps":25.495365,"preset":"Quality","quality":1,"full_gpu":0,"low1":17.974297,"max_ms":56.694,"texture_ms":3.665685,"idle_ms":1.4278,"margin_mib":398.668,"lighting_ms":""},
+{"report":39,"frames":134,"fps":26.158137,"preset":"Quality","quality":1,"full_gpu":0,"low1":15.640274,"max_ms":72.522,"texture_ms":3.385903,"idle_ms":1.2784,"margin_mib":1228.387,"lighting_ms":""},
+{"report":40,"frames":139,"fps":27.43292,"preset":"Quality","quality":1,"full_gpu":0,"low1":19.847374,"max_ms":51.044,"texture_ms":2.832813,"idle_ms":1.766,"margin_mib":1170.855,"lighting_ms":""},
+{"report":41,"frames":127,"fps":24.596349,"preset":"Quality","quality":1,"full_gpu":0,"low1":15.942988,"max_ms":66.018,"texture_ms":4.00248,"idle_ms":2.6427,"margin_mib":738.398,"lighting_ms":""},
+{"report":42,"frames":140,"fps":27.371999,"preset":"Quality","quality":1,"full_gpu":0,"low1":17.543398,"max_ms":58.669,"texture_ms":2.469914,"idle_ms":1.2227,"margin_mib":709.922,"lighting_ms":""},
+{"report":43,"frames":146,"fps":28.743654,"preset":"Quality","quality":1,"full_gpu":0,"low1":18.633077,"max_ms":54.155,"texture_ms":3.094329,"idle_ms":1.2183,"margin_mib":955.801,"lighting_ms":""},
+{"report":44,"frames":148,"fps":29.313676,"preset":"Quality","quality":1,"full_gpu":0,"low1":18.887346,"max_ms":54.1,"texture_ms":2.648453,"idle_ms":1.5206,"margin_mib":575.941,"lighting_ms":""},
+{"report":45,"frames":137,"fps":26.826456,"preset":"Quality","quality":1,"full_gpu":0,"low1":17.56682,"max_ms":57.311,"texture_ms":2.428555,"idle_ms":1.666,"margin_mib":391.301,"lighting_ms":""},
+{"report":46,"frames":130,"fps":25.607297,"preset":"Quality","quality":1,"full_gpu":0,"low1":17.257,"max_ms":59.616,"texture_ms":3.169908,"idle_ms":2.6216,"margin_mib":372.84,"lighting_ms":""},
+{"report":47,"frames":131,"fps":25.627873,"preset":"Quality","quality":1,"full_gpu":0,"low1":16.725764,"max_ms":61.216,"texture_ms":2.142725,"idle_ms":1.591,"margin_mib":998.52,"lighting_ms":""},
+{"report":49,"frames":152,"fps":29.756859,"preset":"Quality","quality":1,"full_gpu":0,"low1":20.361622,"max_ms":49.224,"texture_ms":0.331717,"idle_ms":0.5399,"margin_mib":1031.195,"lighting_ms":""},
+{"report":50,"frames":146,"fps":28.558452,"preset":"Quality","quality":1,"full_gpu":0,"low1":18.681113,"max_ms":56.148,"texture_ms":0.940185,"idle_ms":1.7738,"margin_mib":963.66,"lighting_ms":""},
+{"report":51,"frames":142,"fps":27.99312,"preset":"Quality","quality":1,"full_gpu":0,"low1":18.392665,"max_ms":55.53,"texture_ms":0.475958,"idle_ms":0.5569,"margin_mib":893.348,"lighting_ms":""},
+{"report":52,"frames":142,"fps":27.915038,"preset":"Quality","quality":1,"full_gpu":0,"low1":19.57426,"max_ms":51.473,"texture_ms":0.527979,"idle_ms":0.3843,"margin_mib":895.984,"lighting_ms":""},
+{"report":53,"frames":141,"fps":27.648197,"preset":"Quality","quality":1,"full_gpu":0,"low1":19.195332,"max_ms":52.837,"texture_ms":0.515454,"idle_ms":0.4752,"margin_mib":820.367,"lighting_ms":""},
+{"report":54,"frames":148,"fps":29.249012,"preset":"Quality","quality":1,"full_gpu":0,"low1":20.022826,"max_ms":50.079,"texture_ms":0.625595,"idle_ms":0.7905,"margin_mib":789.172,"lighting_ms":""},
+{"report":55,"frames":135,"fps":25.087159,"preset":"Quality","quality":1,"full_gpu":0,"low1":3.797185,"max_ms":462.981,"texture_ms":1.044467,"idle_ms":4.4735,"margin_mib":701.535,"lighting_ms":""},
+{"report":56,"frames":141,"fps":27.66724,"preset":"Quality","quality":1,"full_gpu":0,"low1":18.910741,"max_ms":53.241,"texture_ms":0.262014,"idle_ms":1.1986,"margin_mib":717.223,"lighting_ms":""},
+{"report":57,"frames":132,"fps":25.73707,"preset":"Quality","quality":1,"full_gpu":0,"low1":17.115228,"max_ms":59.87,"texture_ms":0.851295,"idle_ms":1.3133,"margin_mib":696.0,"lighting_ms":""},
+{"report":58,"frames":132,"fps":26.199599,"preset":"Quality","quality":1,"full_gpu":0,"low1":16.738503,"max_ms":61.779,"texture_ms":1.020636,"idle_ms":1.8852,"margin_mib":560.129,"lighting_ms":""},
+{"report":59,"frames":126,"fps":24.739722,"preset":"Quality","quality":1,"full_gpu":0,"low1":16.953319,"max_ms":62.002,"texture_ms":0.834548,"idle_ms":2.1683,"margin_mib":561.633,"lighting_ms":""},
+{"report":60,"frames":123,"fps":24.195143,"preset":"Quality","quality":1,"full_gpu":0,"low1":16.654869,"max_ms":62.377,"texture_ms":1.340642,"idle_ms":1.4336,"margin_mib":351.113,"lighting_ms":""},
+{"report":61,"frames":131,"fps":25.614479,"preset":"Quality","quality":1,"full_gpu":0,"low1":17.712439,"max_ms":57.415,"texture_ms":0.406076,"idle_ms":2.0154,"margin_mib":429.316,"lighting_ms":""},
+{"report":62,"frames":137,"fps":27.066631,"preset":"Quality","quality":1,"full_gpu":0,"low1":18.409765,"max_ms":54.726,"texture_ms":0.353321,"idle_ms":2.1397,"margin_mib":383.602,"lighting_ms":""},
+{"report":63,"frames":145,"fps":28.59237,"preset":"Quality","quality":1,"full_gpu":0,"low1":20.029844,"max_ms":50.374,"texture_ms":0.432738,"idle_ms":3.0315,"margin_mib":445.754,"lighting_ms":""},
+{"report":64,"frames":154,"fps":30.563178,"preset":"Quality","quality":1,"full_gpu":0,"low1":20.566822,"max_ms":48.717,"texture_ms":0.614942,"idle_ms":2.7645,"margin_mib":440.949,"lighting_ms":""},
+{"report":65,"frames":144,"fps":28.126923,"preset":"Quality","quality":1,"full_gpu":0,"low1":19.39883,"max_ms":52.285,"texture_ms":0.391403,"idle_ms":1.4377,"margin_mib":463.813,"lighting_ms":""},
+{"report":66,"frames":137,"fps":26.819545,"preset":"Quality","quality":1,"full_gpu":0,"low1":8.945504,"max_ms":116.525,"texture_ms":1.327175,"idle_ms":4.2997,"margin_mib":426.363,"lighting_ms":""},
+{"report":67,"frames":128,"fps":22.269917,"preset":"Quality","quality":1,"full_gpu":0,"low1":2.411896,"max_ms":756.263,"texture_ms":1.313367,"idle_ms":9.1477,"margin_mib":1208.449,"lighting_ms":""},
+{"report":68,"frames":136,"fps":26.605615,"preset":"Quality","quality":1,"full_gpu":0,"low1":19.12631,"max_ms":52.533,"texture_ms":0.410434,"idle_ms":0.5724,"margin_mib":1213.867,"lighting_ms":""},
+{"report":69,"frames":132,"fps":25.766419,"preset":"Quality","quality":1,"full_gpu":0,"low1":10.948286,"max_ms":105.749,"texture_ms":0.717909,"idle_ms":1.2234,"margin_mib":1240.305,"lighting_ms":""},
+{"report":70,"frames":122,"fps":23.818174,"preset":"Quality","quality":1,"full_gpu":0,"low1":7.728035,"max_ms":183.197,"texture_ms":1.109795,"idle_ms":2.8369,"margin_mib":1115.672,"lighting_ms":""},
+{"report":71,"frames":112,"fps":21.644214,"preset":"Quality","quality":1,"full_gpu":0,"low1":2.588039,"max_ms":712.715,"texture_ms":1.163857,"idle_ms":7.8568,"margin_mib":1211.633,"lighting_ms":""},
+{"report":72,"frames":145,"fps":28.607296,"preset":"Quality","quality":1,"full_gpu":0,"low1":11.871057,"max_ms":110.229,"texture_ms":1.235214,"idle_ms":3.4314,"margin_mib":1132.453,"lighting_ms":""},
+{"report":73,"frames":142,"fps":28.118751,"preset":"Quality","quality":1,"full_gpu":0,"low1":19.00039,"max_ms":55.183,"texture_ms":1.193599,"idle_ms":3.5236,"margin_mib":952.414,"lighting_ms":""},
+{"report":74,"frames":152,"fps":30.009143,"preset":"Quality","quality":1,"full_gpu":0,"low1":19.726784,"max_ms":51.553,"texture_ms":0.445704,"idle_ms":2.8116,"margin_mib":911.891,"lighting_ms":""}
+],
+"60":[
+{"report":6,"frames":135,"fps":26.329293,"preset":"Quality","quality":1,"full_gpu":0,"low1":6.995331,"max_ms":155.626,"texture_ms":1.229807,"idle_ms":2.4624,"margin_mib":1059.813,"lighting_ms":""},
+{"report":7,"frames":197,"fps":38.930583,"preset":"Quality","quality":1,"full_gpu":0,"low1":11.895062,"max_ms":110.187,"texture_ms":0.72369,"idle_ms":6.3426,"margin_mib":653.797,"lighting_ms":""},
+{"report":8,"frames":169,"fps":33.10336,"preset":"Quality","quality":1,"full_gpu":0,"low1":24.084198,"max_ms":41.565,"texture_ms":0.412183,"idle_ms":0.1556,"margin_mib":489.355,"lighting_ms":""},
+{"report":9,"frames":159,"fps":31.25403,"preset":"Quality","quality":1,"full_gpu":0,"low1":21.848134,"max_ms":48.548,"texture_ms":1.221226,"idle_ms":0.1694,"margin_mib":460.965,"lighting_ms":""},
+{"report":10,"frames":147,"fps":28.425604,"preset":"Quality","quality":1,"full_gpu":0,"low1":13.545547,"max_ms":89.188,"texture_ms":0.391116,"idle_ms":0.2819,"margin_mib":552.957,"lighting_ms":""},
+{"report":11,"frames":87,"fps":15.057137,"preset":"Switch","quality":0,"full_gpu":0,"low1":0.556287,"max_ms":1797.633,"texture_ms":0.426966,"idle_ms":28.2935,"margin_mib":495.105,"lighting_ms":""},
+{"report":12,"frames":147,"fps":28.840098,"preset":"Balanced","quality":0,"full_gpu":1,"low1":20.146871,"max_ms":51.108,"texture_ms":0.386395,"idle_ms":0.2675,"margin_mib":3444.387,"lighting_ms":"6.261196"},
+{"report":13,"frames":156,"fps":30.381753,"preset":"Balanced","quality":0,"full_gpu":0,"low1":20.263219,"max_ms":50.584,"texture_ms":0.761135,"idle_ms":0.7773,"margin_mib":3606.324,"lighting_ms":""},
+{"report":14,"frames":152,"fps":29.886055,"preset":"Balanced","quality":0,"full_gpu":0,"low1":20.014611,"max_ms":50.149,"texture_ms":1.150704,"idle_ms":1.3517,"margin_mib":3462.793,"lighting_ms":""},
+{"report":15,"frames":151,"fps":29.576469,"preset":"Balanced","quality":0,"full_gpu":0,"low1":18.964536,"max_ms":53.394,"texture_ms":0.983728,"idle_ms":1.2728,"margin_mib":3438.297,"lighting_ms":""},
+{"report":16,"frames":163,"fps":32.028622,"preset":"Balanced","quality":0,"full_gpu":0,"low1":20.755285,"max_ms":48.261,"texture_ms":1.148252,"idle_ms":1.3426,"margin_mib":3419.625,"lighting_ms":""},
+{"report":17,"frames":156,"fps":30.775337,"preset":"Balanced","quality":0,"full_gpu":0,"low1":20.177155,"max_ms":49.643,"texture_ms":1.063724,"idle_ms":0.8307,"margin_mib":3398.195,"lighting_ms":""},
+{"report":18,"frames":153,"fps":30.06926,"preset":"Balanced","quality":0,"full_gpu":0,"low1":19.239649,"max_ms":55.842,"texture_ms":0.36183,"idle_ms":0.0767,"margin_mib":3411.246,"lighting_ms":""},
+{"report":19,"frames":109,"fps":18.302108,"preset":"Switch","quality":0,"full_gpu":0,"low1":0.906078,"max_ms":1948.213,"texture_ms":0.440385,"idle_ms":19.0998,"margin_mib":2679.145,"lighting_ms":""},
+{"report":20,"frames":147,"fps":28.98173,"preset":"Quality","quality":1,"full_gpu":0,"low1":20.877481,"max_ms":47.932,"texture_ms":0.745782,"idle_ms":0.1209,"margin_mib":3585.297,"lighting_ms":""},
+{"report":21,"frames":147,"fps":28.978965,"preset":"Quality","quality":1,"full_gpu":0,"low1":20.119915,"max_ms":50.896,"texture_ms":0.791986,"idle_ms":0.2851,"margin_mib":3771.023,"lighting_ms":""},
+{"report":22,"frames":149,"fps":29.379625,"preset":"Quality","quality":1,"full_gpu":0,"low1":19.85841,"max_ms":50.367,"texture_ms":1.654544,"idle_ms":0.5048,"margin_mib":3772.141,"lighting_ms":""},
+{"report":23,"frames":143,"fps":28.082446,"preset":"Quality","quality":1,"full_gpu":0,"low1":20.084354,"max_ms":50.976,"texture_ms":1.97828,"idle_ms":0.6156,"margin_mib":3801.023,"lighting_ms":""},
+{"report":24,"frames":141,"fps":27.817778,"preset":"Quality","quality":1,"full_gpu":0,"low1":19.724839,"max_ms":50.787,"texture_ms":1.950213,"idle_ms":0.4943,"margin_mib":3759.523,"lighting_ms":""},
+{"report":25,"frames":149,"fps":29.286145,"preset":"Quality","quality":1,"full_gpu":0,"low1":19.756404,"max_ms":50.618,"texture_ms":1.641376,"idle_ms":0.3413,"margin_mib":3722.93,"lighting_ms":""},
+{"report":26,"frames":156,"fps":30.70124,"preset":"Quality","quality":1,"full_gpu":0,"low1":20.105958,"max_ms":50.468,"texture_ms":1.163186,"idle_ms":0.1451,"margin_mib":3857.344,"lighting_ms":""},
+{"report":27,"frames":142,"fps":28.105499,"preset":"Quality","quality":1,"full_gpu":0,"low1":21.380542,"max_ms":47.107,"texture_ms":1.059415,"idle_ms":0.0414,"margin_mib":3872.047,"lighting_ms":""},
+{"report":28,"frames":161,"fps":31.793658,"preset":"Quality","quality":1,"full_gpu":0,"low1":20.612607,"max_ms":51.776,"texture_ms":0.977273,"idle_ms":0.1783,"margin_mib":3938.434,"lighting_ms":""},
+{"report":29,"frames":171,"fps":33.740635,"preset":"Quality","quality":1,"full_gpu":0,"low1":23.493481,"max_ms":43.235,"texture_ms":0.651994,"idle_ms":0.0782,"margin_mib":4224.879,"lighting_ms":""},
+{"report":30,"frames":158,"fps":31.364932,"preset":"Quality","quality":1,"full_gpu":0,"low1":21.66237,"max_ms":46.902,"texture_ms":0.749373,"idle_ms":0.0527,"margin_mib":4234.199,"lighting_ms":""},
+{"report":31,"frames":144,"fps":28.335251,"preset":"Quality","quality":1,"full_gpu":0,"low1":22.442911,"max_ms":45.296,"texture_ms":0.734694,"idle_ms":0.0104,"margin_mib":4101.523,"lighting_ms":""},
+{"report":32,"frames":146,"fps":28.601239,"preset":"Quality","quality":1,"full_gpu":0,"low1":20.204877,"max_ms":49.609,"texture_ms":0.957377,"idle_ms":0.0452,"margin_mib":4093.277,"lighting_ms":""},
+{"report":33,"frames":144,"fps":28.492374,"preset":"Quality","quality":1,"full_gpu":0,"low1":21.710576,"max_ms":46.704,"texture_ms":1.129694,"idle_ms":0.0705,"margin_mib":4026.625,"lighting_ms":""},
+{"report":34,"frames":143,"fps":27.931624,"preset":"Quality","quality":1,"full_gpu":0,"low1":17.033599,"max_ms":63.497,"texture_ms":1.756406,"idle_ms":0.8052,"margin_mib":4118.156,"lighting_ms":""},
+{"report":35,"frames":125,"fps":23.581862,"preset":"Quality","quality":1,"full_gpu":0,"low1":2.02876,"max_ms":929.622,"texture_ms":1.990216,"idle_ms":7.3102,"margin_mib":4181.207,"lighting_ms":""},
+{"report":36,"frames":144,"fps":28.203927,"preset":"Quality","quality":1,"full_gpu":1,"low1":19.330582,"max_ms":51.91,"texture_ms":2.192306,"idle_ms":1.44,"margin_mib":4228.598,"lighting_ms":"6.747273"},
+{"report":37,"frames":137,"fps":26.831079,"preset":"Quality","quality":1,"full_gpu":0,"low1":18.025163,"max_ms":57.573,"texture_ms":2.404204,"idle_ms":1.3317,"margin_mib":3877.168,"lighting_ms":""},
+{"report":38,"frames":134,"fps":26.285591,"preset":"Quality","quality":1,"full_gpu":0,"low1":7.175969,"max_ms":143.133,"texture_ms":2.129351,"idle_ms":1.0494,"margin_mib":3447.828,"lighting_ms":""},
+{"report":39,"frames":139,"fps":27.305514,"preset":"Quality","quality":1,"full_gpu":0,"low1":6.471696,"max_ms":155.525,"texture_ms":1.166302,"idle_ms":2.7475,"margin_mib":3612.0,"lighting_ms":""},
+{"report":40,"frames":140,"fps":27.57748,"preset":"Quality","quality":1,"full_gpu":0,"low1":11.191629,"max_ms":119.409,"texture_ms":1.469514,"idle_ms":1.0492,"margin_mib":3401.531,"lighting_ms":""},
+{"report":41,"frames":151,"fps":29.751174,"preset":"Quality","quality":1,"full_gpu":0,"low1":19.032936,"max_ms":53.121,"texture_ms":1.31006,"idle_ms":0.2916,"margin_mib":3304.938,"lighting_ms":""},
+{"report":42,"frames":142,"fps":27.944054,"preset":"Quality","quality":1,"full_gpu":0,"low1":18.812906,"max_ms":53.311,"texture_ms":1.630542,"idle_ms":0.2738,"margin_mib":2982.262,"lighting_ms":""},
+{"report":43,"frames":137,"fps":26.965372,"preset":"Quality","quality":1,"full_gpu":0,"low1":17.688471,"max_ms":58.457,"texture_ms":2.314482,"idle_ms":0.8641,"margin_mib":2817.199,"lighting_ms":""},
+{"report":44,"frames":121,"fps":23.821894,"preset":"Quality","quality":1,"full_gpu":1,"low1":12.594617,"max_ms":80.305,"texture_ms":2.397132,"idle_ms":3.864,"margin_mib":2687.234,"lighting_ms":"7.542841"},
+{"report":45,"frames":132,"fps":25.932173,"preset":"Quality","quality":1,"full_gpu":1,"low1":14.742305,"max_ms":81.422,"texture_ms":2.309492,"idle_ms":0.959,"margin_mib":2580.313,"lighting_ms":"7.648969"},
+{"report":46,"frames":129,"fps":25.464244,"preset":"Quality","quality":1,"full_gpu":0,"low1":16.285717,"max_ms":61.997,"texture_ms":2.199837,"idle_ms":3.3937,"margin_mib":2445.133,"lighting_ms":""},
+{"report":47,"frames":128,"fps":25.089701,"preset":"Quality","quality":1,"full_gpu":0,"low1":16.277366,"max_ms":65.306,"texture_ms":2.806477,"idle_ms":1.1286,"margin_mib":2093.629,"lighting_ms":""},
+{"report":48,"frames":133,"fps":26.121742,"preset":"Quality","quality":1,"full_gpu":0,"low1":16.67014,"max_ms":60.053,"texture_ms":2.45515,"idle_ms":1.1253,"margin_mib":2102.695,"lighting_ms":""},
+{"report":49,"frames":154,"fps":30.452284,"preset":"Quality","quality":1,"full_gpu":0,"low1":17.854114,"max_ms":61.022,"texture_ms":1.595864,"idle_ms":0.7391,"margin_mib":2147.426,"lighting_ms":""},
+{"report":50,"frames":154,"fps":30.036608,"preset":"Quality","quality":1,"full_gpu":0,"low1":19.405983,"max_ms":53.055,"texture_ms":1.655909,"idle_ms":1.0335,"margin_mib":1971.652,"lighting_ms":""},
+{"report":51,"frames":135,"fps":26.260468,"preset":"Quality","quality":1,"full_gpu":0,"low1":17.586128,"max_ms":58.097,"texture_ms":2.49857,"idle_ms":1.818,"margin_mib":1529.887,"lighting_ms":""},
+{"report":52,"frames":129,"fps":25.25927,"preset":"Quality","quality":1,"full_gpu":0,"low1":17.607804,"max_ms":58.576,"texture_ms":1.881155,"idle_ms":1.8246,"margin_mib":1333.188,"lighting_ms":""},
+{"report":53,"frames":137,"fps":26.664902,"preset":"Quality","quality":1,"full_gpu":1,"low1":18.266175,"max_ms":55.772,"texture_ms":2.063832,"idle_ms":1.3829,"margin_mib":1088.074,"lighting_ms":"7.623057"},
+{"report":54,"frames":131,"fps":25.683444,"preset":"Quality","quality":1,"full_gpu":1,"low1":17.845989,"max_ms":56.08,"texture_ms":2.540229,"idle_ms":0.9687,"margin_mib":1064.691,"lighting_ms":"8.053438"},
+{"report":55,"frames":122,"fps":24.020391,"preset":"Quality","quality":1,"full_gpu":0,"low1":3.269106,"max_ms":541.722,"texture_ms":1.715164,"idle_ms":5.5057,"margin_mib":834.266,"lighting_ms":""},
+{"report":56,"frames":141,"fps":27.95702,"preset":"Quality","quality":1,"full_gpu":0,"low1":18.762782,"max_ms":53.366,"texture_ms":0.683447,"idle_ms":0.1448,"margin_mib":860.199,"lighting_ms":""},
+{"report":57,"frames":139,"fps":27.34562,"preset":"Quality","quality":1,"full_gpu":0,"low1":19.013395,"max_ms":53.361,"texture_ms":0.485532,"idle_ms":0.1481,"margin_mib":814.988,"lighting_ms":""},
+{"report":58,"frames":139,"fps":27.46177,"preset":"Quality","quality":1,"full_gpu":0,"low1":18.572861,"max_ms":54.381,"texture_ms":0.756784,"idle_ms":0.5312,"margin_mib":807.074,"lighting_ms":""},
+{"report":59,"frames":145,"fps":28.50788,"preset":"Quality","quality":1,"full_gpu":0,"low1":18.597904,"max_ms":53.818,"texture_ms":0.431738,"idle_ms":0.3181,"margin_mib":818.773,"lighting_ms":""},
+{"report":60,"frames":127,"fps":25.12617,"preset":"Quality","quality":1,"full_gpu":0,"low1":16.055101,"max_ms":62.997,"texture_ms":1.369378,"idle_ms":3.0476,"margin_mib":520.16,"lighting_ms":""},
+{"report":61,"frames":139,"fps":27.540535,"preset":"Quality","quality":1,"full_gpu":0,"low1":17.716989,"max_ms":56.637,"texture_ms":0.486806,"idle_ms":1.6234,"margin_mib":697.348,"lighting_ms":""},
+{"report":62,"frames":142,"fps":27.945659,"preset":"Quality","quality":1,"full_gpu":0,"low1":19.82809,"max_ms":50.456,"texture_ms":0.453225,"idle_ms":0.7779,"margin_mib":796.094,"lighting_ms":""},
+{"report":63,"frames":140,"fps":27.612993,"preset":"Quality","quality":1,"full_gpu":0,"low1":18.887346,"max_ms":53.353,"texture_ms":0.603757,"idle_ms":0.5028,"margin_mib":757.48,"lighting_ms":""},
+{"report":64,"frames":142,"fps":27.920658,"preset":"Quality","quality":1,"full_gpu":0,"low1":19.032212,"max_ms":52.916,"texture_ms":0.447577,"idle_ms":0.4511,"margin_mib":717.574,"lighting_ms":""},
+{"report":65,"frames":143,"fps":28.16639,"preset":"Quality","quality":1,"full_gpu":0,"low1":18.989024,"max_ms":52.669,"texture_ms":0.724643,"idle_ms":0.4418,"margin_mib":710.496,"lighting_ms":""},
+{"report":66,"frames":135,"fps":26.568872,"preset":"Quality","quality":1,"full_gpu":0,"low1":18.244679,"max_ms":56.41,"texture_ms":1.035652,"idle_ms":0.3404,"margin_mib":583.586,"lighting_ms":""},
+{"report":67,"frames":129,"fps":25.316327,"preset":"Quality","quality":1,"full_gpu":0,"low1":16.252103,"max_ms":64.047,"texture_ms":2.342163,"idle_ms":1.4327,"margin_mib":461.57,"lighting_ms":""},
+{"report":68,"frames":146,"fps":28.868589,"preset":"Quality","quality":1,"full_gpu":0,"low1":18.662984,"max_ms":55.736,"texture_ms":0.86624,"idle_ms":1.2027,"margin_mib":681.59,"lighting_ms":""},
+{"report":70,"frames":132,"fps":26.01506,"preset":"Quality","quality":1,"full_gpu":0,"low1":14.371223,"max_ms":74.172,"texture_ms":2.17575,"idle_ms":2.5498,"margin_mib":270.754,"lighting_ms":""},
+{"report":71,"frames":132,"fps":25.968451,"preset":"Quality","quality":1,"full_gpu":0,"low1":17.036501,"max_ms":59.346,"texture_ms":1.200932,"idle_ms":3.4743,"margin_mib":664.0,"lighting_ms":""},
+{"report":72,"frames":128,"fps":25.189125,"preset":"Quality","quality":1,"full_gpu":0,"low1":13.284005,"max_ms":80.699,"texture_ms":1.678047,"idle_ms":3.7342,"margin_mib":697.504,"lighting_ms":""},
+{"report":73,"frames":142,"fps":27.807979,"preset":"Quality","quality":1,"full_gpu":0,"low1":19.607266,"max_ms":51.42,"texture_ms":0.743859,"idle_ms":0.7443,"margin_mib":891.234,"lighting_ms":""},
+{"report":74,"frames":137,"fps":26.949581,"preset":"Quality","quality":1,"full_gpu":0,"low1":17.697079,"max_ms":57.13,"texture_ms":0.895416,"idle_ms":1.2086,"margin_mib":968.063,"lighting_ms":""},
+{"report":75,"frames":144,"fps":28.262348,"preset":"Quality","quality":1,"full_gpu":0,"low1":19.53373,"max_ms":51.344,"texture_ms":0.98459,"idle_ms":0.4553,"margin_mib":1026.219,"lighting_ms":""},
+{"report":76,"frames":143,"fps":28.083858,"preset":"Quality","quality":1,"full_gpu":0,"low1":19.438613,"max_ms":53.69,"texture_ms":0.522448,"idle_ms":0.1282,"margin_mib":1084.273,"lighting_ms":""},
+{"report":77,"frames":150,"fps":29.563588,"preset":"Quality","quality":1,"full_gpu":0,"low1":20.500835,"max_ms":48.859,"texture_ms":0.966873,"idle_ms":0.4619,"margin_mib":988.719,"lighting_ms":""},
+{"report":78,"frames":141,"fps":27.768642,"preset":"Quality","quality":1,"full_gpu":0,"low1":19.20879,"max_ms":54.057,"texture_ms":1.30756,"idle_ms":0.3356,"margin_mib":733.105,"lighting_ms":""},
+{"report":79,"frames":138,"fps":26.970856,"preset":"Quality","quality":1,"full_gpu":0,"low1":18.669778,"max_ms":54.413,"texture_ms":1.024072,"idle_ms":0.303,"margin_mib":686.738,"lighting_ms":""},
+{"report":80,"frames":136,"fps":26.723399,"preset":"Quality","quality":1,"full_gpu":0,"low1":18.759086,"max_ms":53.988,"texture_ms":0.8375,"idle_ms":0.4077,"margin_mib":668.555,"lighting_ms":""},
+{"report":81,"frames":135,"fps":26.38028,"preset":"Quality","quality":1,"full_gpu":0,"low1":17.753318,"max_ms":56.331,"texture_ms":1.323244,"idle_ms":1.3396,"margin_mib":607.492,"lighting_ms":""}
+]
+};
+const $=key=>document.getElementById(key);
+const ver=$('ver'),slider=$('choose'),chart=$('chart');
+let rows, width;
+function draw() {
+ rows=runs[ver.value]; slider.max=rows.length-1;
+ const first=rows[0].report,last=rows[rows.length-1].report;
+ width=893/(last-first+1);
+ let svg='<svg viewBox="0 0 970 315" role="img" aria-label="帧率及系统提交余量随采样窗口的变化"><rect x="56" y="21" width="893" height="260" fill="#f5f8fb"/>';
+ for(const r of rows) if (!r.quality) svg+='<rect x="'+(56+width*(r.report-first))+'" y="21" width="'+(width+.3)+'" height="260" fill="#fff0ce"/>';
+ const x=r=>56+width*(r.report-first+.5);
+ const line=(a,b,c,d,stroke,extra='')=>'<line x1="'+a+'" y1="'+b+'" x2="'+c+'" y2="'+d+'" stroke="'+stroke+'" '+extra+'/>';
+ const label=(a,b,s)=>'<text x="'+a+'" y="'+b+'">'+s+'</text>';
+ svg+=label(8,15,'FPS')+label(8,204,'MiB');
+ for(const [key,min,max,top,h,levels,colour] of [['fps',10,40,26,144,[15,20,25,30,35,40],'#00786d'],['margin_mib',0,5000,190,90,[0,2000,4000],'#a95724']]){
+   const y=val=>top+h*(1-Math.min(1,(val-min)/(max-min)));
+   for (const value of levels)svg+=line(56,y(value),949,y(value),value===30?'#557b8c':'#dce5eb',value===30?'stroke-dasharray="4,3"':'')+label(12,y(value)+4,value);
+   rows.forEach((r,i)=>{
+     const prev=rows[i-1];
+     if(prev&&prev.report+1===r.report)svg+=line(x(prev),y(prev[key]),x(r),y(r[key]),colour,'stroke-width="2"');
+     svg+='<circle cx="'+x(r)+'" cy="'+y(r[key])+'" r="'+(r.full_gpu&&key==='fps'?4:2.2)+'" fill="'+(r.full_gpu&&key==='fps'?'#255be8':colour)+'"/>';
+   });
+ }
+ for(const r of rows) if(r.report%5===0)svg+=label(x(r)-8,304,r.report);
+ svg+='<line id="cursor" x1="0" y1="21" x2="0" y2="282" stroke="#263746" stroke-width="1.5" stroke-dasharray="4 3"/></svg>';
+ chart.innerHTML=svg;
+ slider.value=Math.max(0,rows.findIndex(r=>r.report===44));
+ chart.firstChild.onpointermove=e=>{
+  const box=e.currentTarget.getBoundingClientRect(),target=(e.clientX-box.left)*970/box.width;
+  let closest=0;
+  rows.forEach((r,i)=>{if(Math.abs(x(r)-target)<Math.abs(x(rows[closest])-target)) closest=i;});
+  slider.value=closest; show();
+ };
+ show();
+}
+function show() {
+ const r=rows[Number(slider.value)],cx=56+width*(r.report-rows[0].report+.5);
+ const cur=$('cursor');cur.setAttribute('x1',cx);cur.setAttribute('x2',cx);
+ const fmt=(k,d=2)=>r[k]==null||r[k]===''?'—':Number(r[k]).toFixed(d);
+ const name={Quality:'质量档',Balanced:'平衡档',Switch:'画质切换'}[r.preset];
+ $('data').textContent='#'+r.report+'　'+name+'　'+r.frames+' 帧　'+fmt('fps')+' FPS　1% Low '+fmt('low1')+'　最大帧 '+fmt('max_ms')+' ms　纹理 '+fmt('texture_ms')+' ms　队列空闲 '+fmt('idle_ms')+' ms　系统提交余量 '+fmt('margin_mib',0)+' MiB　'+(r.full_gpu?'光照 '+fmt('lighting_ms')+' ms':'无完整 GPU 分段');
+}
+ver.onchange=draw;slider.oninput=show;
+$('prev').onclick=()=>{slider.stepDown();show()};$('next').onclick=()=>{slider.stepUp();show()};
+document.querySelectorAll('button[data-no]').forEach(b=>b.onclick=()=>{ver.value='60';draw();slider.value=rows.findIndex(r=>r.report===Number(b.dataset.no));show()});
+draw();
+</script></html>

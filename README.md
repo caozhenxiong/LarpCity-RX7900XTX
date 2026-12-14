@@ -1,7 +1,9 @@
 # LarpCity · RX 7900 XTX
 
-本仓库基于本地 LarpCity 1.3.1 AMD 源码快照，包含截至 Opt55 的图形运行时、资源预读、着色器实验、监控脚本和测试。当前版本的离线测试与游戏内实测分开记录。
+本仓库基于本地 LarpCity 1.3.1 AMD 源码快照，包含截至 Opt60 的图形运行时、资源预读、着色器实验、监控脚本和测试。当前版本的离线测试与游戏内实测分开记录。
 
+- [Opt56–60 实施回顾与 Opt61–67 计划](rx7900xtx/opt60/PLAN.md) · [Opt60 集成版与独立开关](rx7900xtx/opt60/README.md) · [Opt56 诊断基线](rx7900xtx/opt56/README.md)
+- [Opt56 与 Opt60 诊断对比](rx7900xtx/opt60/results-2026-12-14.md) · [139 个窗口](rx7900xtx/opt60/windows-2026-12-14.csv) · [19,660 帧耗时](rx7900xtx/opt60/frames-2026-12-14.csv) · [离线交互图](rx7900xtx/opt60/diagnosis-2026-12-14.html)
 - [Opt55 集成版、启动入口与离线验证](rx7900xtx/opt55/README.md) · [Opt55 游戏内实测报告](rx7900xtx/opt55/results-2026-12-14.md)
 - [Opt55 持续低帧诊断](rx7900xtx/opt55/diagnose-2026-12-14.md) · [50 个诊断窗口 CSV](rx7900xtx/opt55/diagnose-2026-12-14.csv)
 - [Opt54 阶段计时与 Opt55 着色器审计](rx7900xtx/opt55/shader/README.md)
@@ -9,6 +11,10 @@
 - [Opt40 改动、运行配置及回退说明](rx7900xtx/opt40/README.md)
 - [Opt38 着色器验证流程](rx7900xtx/opt40/shader/README.md)
 - 上游自动化工作流存放在 `.github/upstream-workflows/`，在这个分支上不会自动执行。
+
+## 2026-12-14 诊断 · Opt56 与 Opt60
+
+同为 4K FSR 质量档的实玩窗口，平均 FPS 从 27.60 升到 27.89，1% Low 从 10.57 升到 11.96，但 33.333 ms 内完成的帧占比从 35.86% 降到 33.02%。高流送重载的纹理提交耗时下降约 28%。Opt60 中途切换过画质，包含切换的全程 1% Low 为 8.14。两次诊断的路线和采样位置不同，结果与下方正式游玩数据分开列示。
 
 ## 2026-12-14 实测 · Opt25 至 Opt55
 
@@ -42,7 +48,7 @@ if ((Get-FileHash -LiteralPath $table -Algorithm SHA256 -ErrorAction Stop).Hash 
 cargo build --release --locked -p larp --bin larp
 ```
 
-游戏文件、存档、运行库、DXIL 编译产物、管线缓存、实测日志和本机配置均不随仓库提供。Opt40、Opt47 和 Opt55 启动脚本用于配套的本地安装目录，直接克隆后需另行准备运行环境。下方保留上游说明和许可信息。
+游戏文件、存档、运行库、DXIL 编译产物、管线缓存、原始日志和本机配置均不随仓库提供。Opt40、Opt47、Opt55、Opt56 和 Opt60 启动脚本用于配套的本地安装目录，直接克隆后需另行准备运行环境。下方保留上游说明和许可信息。
 
 ## LarpCity (`larp`)
 
