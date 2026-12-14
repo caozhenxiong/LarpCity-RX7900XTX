@@ -8255,6 +8255,48 @@ impl Host {
         out
     }
 
+    /// Starts already staged fed-heap copies before the texture prelude and
+    /// before this submission's pieces put any tile waits on COPY. The fed
+    /// heap has its own destination buffer. Newly queued writes still drain
+    /// afterwards through `small_and_heap_send`, in the feed's order. A
+    /// previously submitted title list must have landed already, since the
+    /// split can expose intermediate writes that a merged drain drops.
+    /// The new title lists wait for the usual fence covering both drains.
+    fn early_heap_send(&self, number: u64) -> Option<(std::time::Instant, usize, u64)> {
+        // The host has one adapter for the process. Keep adapter queries off
+        // the submission path after the first eligible use.
+        static AMD: OnceLock<bool> = OnceLock::new();
+        if !crate::heapfeed::queued() || !*AMD.get_or_init(|| self.is_amd()) {
+            return None;
+        }
+        if finished() < number.saturating_sub(1) {
+            crate::cardzones::sample::observe::early_busy();
+            return None;
+        }
+        let (mut queued, buffer) = crate::heapfeed::take_for_send(number)?;
+        let requests = queued.len();
+        self.copy_send_indexed(number, requests, |i| queued[i].copy_to(&buffer));
+        let enqueued = std::time::Instant::now();
+
+        // `take_for_send` pins arena cuts to `number` on both drains. Keep
+        // standalone upload buffers for the same period.
+        let mut bytes = 0;
+        let mut retired_bytes = 0usize;
+        let mut uploads = Vec::new();
+        for copy in queued.drain(..) {
+            bytes += copy.len;
+            if copy.arena.is_none() {
+                retired_bytes = retired_bytes.saturating_add(copy.len as usize);
+                uploads.push(copy.buffer);
+            }
+        }
+        crate::heapfeed::recycle_queue(queued);
+        if !uploads.is_empty() {
+            retire_release(retired_bytes, uploads);
+        }
+        Some((enqueued, requests, bytes))
+    }
+
     /// Ahead of submission `number`'s lists, and of the card's other copies
     /// ([`Host::card_before`]): the bytes of taken buffers of the
     /// write-combined heap and of buffer objects waiting to go up to their
@@ -11442,7 +11484,16 @@ impl Host {
         // The pieces' uploads (`crate::pieces`): ahead of everything of
         // this submission (merged into `small_and_heap_send` when copy batching is ON).
         clock.end(StepTime::Snapshot);
-        if !crate::perf_flags::opt_copy_batch() {
+        let batch_copies = crate::perf_flags::opt_copy_batch();
+        let early_heap = if batch_copies && crate::perf_flags::opt08_early_heap() {
+            crate::submitzones::to(crate::submitzones::Place::SmallSend);
+            let enqueued = self.early_heap_send(this_submission);
+            clock.end(StepTime::Upload);
+            enqueued
+        } else {
+            None
+        };
+        if !batch_copies {
             crate::submitzones::to(crate::submitzones::Place::PiecesSend);
             self.pieces_send(this_submission);
         }
@@ -11487,7 +11538,10 @@ impl Host {
         // (`crate::shadow::owned_sends`): up ahead of everything.
         clock.end(StepTime::Texture);
         crate::submitzones::to(crate::submitzones::Place::SmallSend);
-        if crate::perf_flags::opt_copy_batch() {
+        if let Some((enqueued, requests, bytes)) = early_heap {
+            crate::cardzones::sample::observe::early_heap(requests, bytes, enqueued.elapsed().as_micros() as u64);
+        }
+        if batch_copies {
             self.small_and_heap_send(this_submission);
         } else {
             if crate::shadow::owned_sends_waiting() {

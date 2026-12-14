@@ -318,6 +318,39 @@ mod tests {
     }
 
     #[test]
+    fn early_heap_drain_preserves_overlapping_writes_and_untouched_bytes() {
+        let pieces = [(1, 10, 2, 4, 12, 3), (1, 10, 20, 40, 8, 3)];
+        let uploads = [(2, 20, 3, 0, 8, 1), (2, 21, 6, 0, 9, 1), (3, 22, 12, 0, 6, 2)];
+        let mut heap: Vec<_> = (0..145u64)
+            .map(|i| (0, 30 + (i % 5) as usize, i % 17, i * 32, 3 + i % 4, 0))
+            .collect();
+        heap.extend([(0, 40, 2, 0, 6, 0), (0, 41, 4, 0, 12, 0), (0, 42, 28, 0, 4, 0)]);
+
+        let mut baseline = [[None; 40]; 4];
+        let mut record = |dst: usize, src: usize, at: u64, off: u64, len: u64| {
+            for k in 0..len {
+                baseline[dst][(at + k) as usize] = Some((src, off + k));
+            }
+        };
+        for &(dst, src, at, off, len, _) in pieces.iter().chain(&uploads).chain(&heap) {
+            record(dst, src, at, off, len);
+        }
+        for split in 0..=heap.len() {
+            let late = [pieces.as_slice(), uploads.as_slice(), &heap[split..]].concat();
+            let mut actual = [[None; 40]; 4];
+            for batch in [&heap[..split], &late] {
+                for (i, len) in sequence(batch, true, true).into_iter().flatten() {
+                    let (dst, src, at, off, _, _) = batch[i];
+                    for k in 0..len {
+                        actual[dst][(at + k) as usize] = Some((src, off + k));
+                    }
+                }
+            }
+            assert_eq!(actual, baseline, "fed-heap split after {split} requests");
+        }
+    }
+
+    #[test]
     fn direct_only_for_disjoint_writes_in_emission_order() {
         let mut v = vec![
             (1, 1, 0, 0, 4, 0),

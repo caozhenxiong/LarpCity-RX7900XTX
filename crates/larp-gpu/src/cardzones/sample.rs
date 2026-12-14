@@ -20,9 +20,18 @@ pub(super) use timeline::interval;
 
 #[inline(always)]
 pub(crate) fn opt07() -> bool {
-    static ENABLED: OnceLock<bool> = OnceLock::new();
-    *ENABLED.get_or_init(|| {
-        std::env::var("LARP_CARD_TIMES").is_ok_and(|v| v.trim().eq_ignore_ascii_case("opt07"))
+    queue_tag().is_some()
+}
+
+fn queue_tag() -> Option<&'static str> {
+    static TAG: OnceLock<Option<&'static str>> = OnceLock::new();
+    *TAG.get_or_init(|| {
+        let value = std::env::var("LARP_CARD_TIMES").ok()?;
+        match value.trim().to_ascii_lowercase().as_str() {
+            "opt07" => Some("Opt07"),
+            "opt10" => Some("Opt10"),
+            _ => None,
+        }
     })
 }
 pub(crate) use capture::{Saved, clock, saved};
@@ -34,8 +43,8 @@ pub(crate) fn paged() -> bool {
 }
 
 pub(crate) fn tag() -> &'static str {
-    if opt07() {
-        "Opt07"
+    if let Some(name) = queue_tag() {
+        name
     } else if paged() {
         "Opt06"
     } else {
@@ -46,7 +55,10 @@ static ACTIVE: AtomicBool = AtomicBool::new(false);
 
 fn schedule(value: &str) -> Option<(u8, u8)> {
     let v = value.trim();
-    if v.eq_ignore_ascii_case("opt06") || v.eq_ignore_ascii_case("opt07") {
+    if v.eq_ignore_ascii_case("opt06")
+        || v.eq_ignore_ascii_case("opt07")
+        || v.eq_ignore_ascii_case("opt10")
+    {
         Some(OPT06)
     } else if v.eq_ignore_ascii_case("opt05") {
         Some((EARLY, LATEST))
@@ -329,7 +341,7 @@ mod tests {
 
     #[test]
     fn no_menu_trigger_and_no_indefinite_wait_for_busy_scenes() {
-        for key in ["opt04", "opt05", "opt06", "opt07"] {
+        for key in ["opt04", "opt05", "opt06", "opt07", "opt10"] {
             let mode = schedule(key).unwrap();
             let mut run = Run::default();
             for _ in 0..100 {

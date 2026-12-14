@@ -30,6 +30,35 @@ static STATS: [Counters; 2] = [const { Counters::new() }; 2];
 static CLOCK: Mutex<(f64, [f64; 6])> = Mutex::new((0., [0.; 6]));
 static SERIES: AtomicU64 = AtomicU64::new(0);
 
+// Host totals, not queue execution time. Only multi-entry global groups
+// need scanning. Early copies may overlap work already in flight.
+static GLOBALS: [AtomicU64; 2] = [const { AtomicU64::new(0) }; 2];
+static EARLY: [AtomicU64; 5] = [const { AtomicU64::new(0) }; 5];
+
+pub(crate) fn early_busy() {
+    if opt07() {
+        EARLY[4].fetch_add(1, Relaxed);
+    }
+}
+
+#[inline]
+pub(crate) fn globals(entries: usize, folded: usize) {
+    if opt07() {
+        GLOBALS[0].fetch_add(entries as u64, Relaxed);
+        if folded != 0 {
+            GLOBALS[1].fetch_add(folded as u64, Relaxed);
+        }
+    }
+}
+
+pub(crate) fn early_heap(requests: usize, bytes: u64, lead_us: u64) {
+    if opt07() {
+        for (counter, n) in EARLY.iter().zip([1, requests as u64, bytes, lead_us]) {
+            counter.fetch_add(n, Relaxed);
+        }
+    }
+}
+
 #[inline]
 pub(crate) fn submitted(q: usize, lists: usize) {
     if opt07() && lists > 0 {
@@ -84,6 +113,9 @@ pub(super) fn report(draws: f64, frames: f64, transition: bool) {
     let (n, total) = std::mem::take(&mut *CLOCK.lock().unwrap_or_else(|e| e.into_inner()));
     let [idle, _, host_wait, ready, gfx_wait, async_wait] =
         total.map(|t| if n > 0. { t / n } else { f64::NAN });
+    let tag = super::tag();
+    let [globals, folded] = GLOBALS.each_ref().map(|v| v.swap(0, Relaxed));
+    let [early, requests, bytes, lead, busy] = EARLY.each_ref().map(|v| v.swap(0, Relaxed));
     for (queue, s) in STATS.iter().enumerate() {
         let batches = s.batches.swap(0, Relaxed);
         let lists = s.lists.swap(0, Relaxed);
@@ -93,13 +125,15 @@ pub(super) fn report(draws: f64, frames: f64, transition: bool) {
         let [textures, ranges, held] = s.conflicts.each_ref().map(|v| v.swap(0, Relaxed));
         let [indirect, bracket] = s.indirect.each_ref().map(|v| v.swap(0, Relaxed));
         tracing::info!(
-            "Opt07 queues report={report} queue={queue} frames={frames:.0} draws={draws:.0} \
+            "{tag} queues report={report} queue={queue} frames={frames:.0} draws={draws:.0} \
              sampling={sampling} transition={transition} batches={batches} lists={lists} \
              wait_title={title} wait_shared={shared} wait_upload={send} wait_unknown={unknown} \
              wait_setup={setup} wait_fetch={fetch} wait_copy={copy} \
              texture_pairs={textures} buffer_pairs={ranges} held_pairs={held} indirect={indirect} bracket={bracket} \
              clock_frames={n:.0} idle_ms={idle:.4} host_wait_ms={host_wait:.4} both_ready_ms={ready:.4} \
-             gfx_wait_ms={gfx_wait:.4} async_wait_ms={async_wait:.4}"
+             gfx_wait_ms={gfx_wait:.4} async_wait_ms={async_wait:.4} \
+             host_multi_globals={globals} host_folded_globals={folded} host_early_batches={early} \
+             host_early_requests={requests} host_early_bytes={bytes} host_early_lead_us={lead} host_early_busy={busy}"
         );
     }
 }

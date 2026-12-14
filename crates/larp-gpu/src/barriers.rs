@@ -4,8 +4,9 @@
 //! `crate::list` `barrier_groups`): PC `D3D12_BARRIER_GROUP`s of buffer and
 //! texture barriers, the values PC sync, access and layout constants.
 //! Each call goes to the host as one `Barrier` call: its buffer
-//! entries as global barriers, one per entry with its four values
-//! unchanged (those that order nothing on the host, SyncBefore or
+//! entries as global barriers, folding adjacent exact duplicates after
+//! normalization (see Read::compact_globals), otherwise keeping their values
+//! (those that order nothing on the host, SyncBefore or
 //! SyncAfter NONE, are dropped), and its texture entries as texture
 //! barriers on the host textures ([`Read::texture`]). A buffer barrier's
 //! resource has no host counterpart: a title buffer's bytes are served by
@@ -794,6 +795,21 @@ impl Read {
         self.kept.push(g);
     }
 
+    /// DirectX-Specs Enhanced Barriers, Sequential Barriers / Global Barriers.
+    /// The host emits a single contiguous GLOBAL group with no commands or
+    /// layout changes between entries. Equal adjacent scopes and accesses
+    /// impose the same dependency once. Do not cross a call, combine masks,
+    /// collapse fallback/common access or touch any texture transitions.
+    /// Classification and clamp widening have already run for every entry.
+    fn compact_globals(&mut self) {
+        if self.kept.len() < 2 {
+            return;
+        }
+        let before = self.kept.len();
+        self.kept.dedup_by(|a, b| a == b && !a.access.contains(&ACCESS_COMMON));
+        crate::cardzones::sample::observe::globals(before, before - self.kept.len());
+    }
+
     /// One entry of a group: kept, dropped, or made [`FULL`].
     fn take(&mut self, g: Global) {
         if !g.known() {
@@ -1028,6 +1044,7 @@ pub(crate) fn title_groups(list: &HostList, count: u32, groups: *const u8) -> bo
     }
     READ.with_borrow_mut(|read| {
         self::read(count, groups, read);
+        read.compact_globals();
         #[cfg(feature = "diagnostics")]
         stats::add(stats::ANY_ACCESS, u64::from(read.any_access));
         #[cfg(feature = "diagnostics")]
@@ -1666,6 +1683,39 @@ mod tests {
         assert_eq!(read.dropped, [1, 0]);
         #[cfg(feature = "diagnostics")]
         assert_eq!((read.widened, read.any_access), (3, 2));
+    }
+
+    #[test]
+    fn opt08_only_adjacent_identical_explicit_global_dependencies_fold() {
+        let a = Global {
+            sync: [SYNC_COMPUTE_SHADING; 2],
+            access: [ACCESS_UNORDERED_ACCESS; 2],
+        };
+        let b = Global { sync: [SYNC_ALL; 2], ..a };
+        let c = Global { access: [ACCESS_UNORDERED_ACCESS, ACCESS_COMMON], ..a };
+        let mut r = Read::default();
+        for g in [a, a, a, b, b, a, FULL, FULL, c, c, a] {
+            r.take(g);
+        }
+        r.compact_globals();
+        assert_eq!(r.kept, [a, b, a, FULL, FULL, c, c, a]);
+        assert!(r.orders_indirect);
+        r.kept.clear();
+        r.compact_globals();
+        assert!(r.kept.is_empty());
+
+        let indirect = Global {
+            sync: [SYNC_COPY, SYNC_EXECUTE_INDIRECT],
+            access: [ACCESS_COPY_DEST, ACCESS_INDIRECT_ARGUMENT],
+        };
+        let mut next = Read::default();
+        next.take(indirect);
+        next.take(indirect);
+        next.compact_globals();
+        assert!(next.orders_indirect);
+        assert_eq!(next.kept.len(), 1);
+        assert_eq!(next.kept[0].sync[1], SYNC_COMPUTE_SHADING | SYNC_EXECUTE_INDIRECT);
+        assert_eq!(next.kept[0].access[1], ACCESS_INDIRECT_ARGUMENT | ACCESS_SHADER_RESOURCE);
     }
 
     #[test]

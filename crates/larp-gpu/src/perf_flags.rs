@@ -35,6 +35,18 @@ pub(crate) fn opt_copy_batch() -> bool {
     env_bool(&ON, "LARP_OPT_COPY_BATCH", "copy-upload batching & coalescing")
 }
 
+/// Local Opt08 trial. Explicit opt-in until matched runs justify a default;
+/// retire this switch after the A/B comparison.
+#[inline]
+pub(crate) fn opt08_early_heap() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| {
+        let on = std::env::var("LARP_OPT08_EARLY_HEAP").is_ok_and(|s| s.trim() == "1");
+        tracing::info!(on, "perf: early feed upload (LARP_OPT08_EARLY_HEAP)");
+        on
+    })
+}
+
 #[inline]
 pub(crate) fn opt_view_mirror() -> bool {
     static ON: OnceLock<bool> = OnceLock::new();

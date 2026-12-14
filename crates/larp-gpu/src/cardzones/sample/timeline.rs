@@ -111,8 +111,9 @@ pub(super) fn report(window: u8, frames: f64) {
         let total = |r: &[(i64, i64)]| r.iter().map(|&(x, y)| y - x).sum::<i64>();
         times = [total(&a), total(&b), intersection(&a, &b)].map(|ns| ns as f64 / 1e6 / frames);
     }
+    let tag = super::tag();
     tracing::info!(
-        "Opt07 GPU timeline window={window} gfx_lists={na} async_lists={nb} lost_intervals={dropped} \
+        "{tag} GPU timeline window={window} gfx_lists={na} async_lists={nb} lost_intervals={dropped} \
         gfx_span_ms={:.6} async_span_ms={:.6} overlap_ms={:.6}",
         times[0],
         times[1],
