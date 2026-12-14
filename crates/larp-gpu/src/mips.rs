@@ -514,7 +514,7 @@ struct Mips {
 static MIPS: Mutex<Option<Mips>> = Mutex::new(None);
 
 fn with_mips<R>(f: impl FnOnce(&mut Mips) -> R) -> R {
-    let mut g = MIPS.lock().unwrap_or_else(|e| e.into_inner());
+    let mut g = crate::opt56::texture56::lock(&MIPS, crate::opt56::texture56::Lock::Mips);
     f(g.get_or_insert_with(Mips::default))
 }
 
@@ -529,9 +529,13 @@ pub(crate) enum Op {
     /// footprint of its bytes in `buffer`.
     Upload {
         into: Arc<Hosted>,
+        // A private resource until the normal first use, owned by this upload.
+        prepared: Option<Box<crate::texevents::opt59::Prepared>>,
         buffer: ID3D12Resource,
         lease: Option<crate::texevents::PageLease>,
         copies: Vec<(u32, D3D12_PLACED_SUBRESOURCE_FOOTPRINT)>,
+        /// Allocated staging span, including alignment. Not GPU bandwidth.
+        bytes: u64,
         slow: Option<Box<SlowUpload>>,
     },
     /// Levels a change keeps, from the texture the handle showed into the
@@ -553,7 +557,7 @@ fn queue(ops: impl IntoIterator<Item = Op>) {
 
 /// What waits for the submission about to start, in order.
 pub(crate) fn take() -> Vec<Op> {
-    std::mem::take(&mut *OPS.lock().unwrap_or_else(|e| e.into_inner()))
+    std::mem::take(&mut *crate::opt56::texture56::lock(&OPS, crate::opt56::texture56::Lock::Ops))
 }
 
 /// The record of `handle`, or the premise its use breaks: not of a
@@ -1110,7 +1114,7 @@ fn land(into: Destination, ok: bool, trace: &mut Landing) {
     };
     // SAFETY: every byte of it has landed.
     let bytes = unsafe { b.memory.bytes() };
-    let (id, d, shape, new, origin) = match work {
+    let (id, mut d, shape, new, origin) = match work {
         Work::Check(check, image) => {
             let image = shifted_image(image);
             let d = detile(&check.shape, &check.hosted, check.new, b.offset, bytes, false, image.as_ref(), DETILED_BYTES, true, false, trace);
@@ -1147,8 +1151,13 @@ fn land(into: Destination, ok: bool, trace: &mut Landing) {
     // to its memory with it, which the memory outlives while a request still
     // holds it.
     drop(b);
+    trace.detile_us = trace.elapsed().saturating_sub(before_detile + trace.upload_us);
+    // The storage worker has real copies. No MIPS, OPS or submission lock
+    // here. Check-only reads, failed detile and loaded handles never enter.
+    if let Some(Op::Upload { into, prepared, .. }) = &mut d.upload {
+        *prepared = crate::texevents::opt59::prepare(into);
+    }
     let before_publish = trace.elapsed();
-    trace.detile_us = before_publish.saturating_sub(before_detile + trace.upload_us);
     with_mips(|m| {
         trace.second_wait_us = trace.elapsed().saturating_sub(before_publish);
         let Ok(r) = record_in(&mut m.slots, handle) else { return };
@@ -1439,7 +1448,7 @@ fn detile(
         }
     }
     if !copies.is_empty() {
-        d.upload = Some(Op::Upload { into: hosted.clone(), buffer, copies, slow: None, lease });
+        d.upload = Some(Op::Upload { into: hosted.clone(), prepared: None, buffer, copies, bytes: total, slow: None, lease });
         d.base = data.wrapping_sub(at as usize).cast_const();
     }
     d
@@ -1844,6 +1853,10 @@ impl Store {
     fn drop_oldest(&mut self, frame: u64) -> Option<u64> {
         let (_, name) = self.kept.pop_first()?;
         let s = self.by_name.remove(&name)?;
+        crate::opt56::texture56::record(|m| {
+            m.evictions += 1;
+            m.evicted_bytes += s.bytes;
+        });
         if crate::opt55::enabled(48) {
             self.real.evicted += 1;
         }

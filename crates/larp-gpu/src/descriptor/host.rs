@@ -1495,6 +1495,28 @@ impl HostHeap {
         self.set_shift(index, 0);
     }
 
+    #[cfg(test)]
+    pub(crate) fn check_retention56(&self, a: &ID3D12Resource, b: &ID3D12Resource) {
+        use windows::core::Interface;
+        use crate::opt56::texture56 as tx;
+        // Real COM references, including an unrelated replacement in the same slot.
+        self.keep(0, Some(a.clone()));
+        self.keep(0, Some(a.clone()));
+        self.keep(0, Some(b.clone()));
+        {
+            let slot = self.kept[0].lock().unwrap();
+            assert_eq!(slot.as_ref().unwrap().as_raw(), b.as_raw());
+        }
+        self.keep(0, None);
+        assert!(self.kept[0].lock().unwrap().is_none());
+        assert!(tx::active());
+        tx::record(|m| {
+            let saved = u64::from(crate::opt56::retain_here());
+            assert_eq!((m.keeps, m.same_keep, m.saved_retire), (4, 1, saved));
+            assert_eq!((m.retires, m.same_retire), (3 - saved, 1 - saved));
+        });
+    }
+
     /// Slot `index` now views `resource` (or nothing of the host's).
     fn keep(&self, index: u32, resource: Option<ID3D12Resource>) {
         #[cfg(feature = "diagnostics")]
@@ -1502,11 +1524,38 @@ impl HostHeap {
             crate::host::shown_after_let_go(resource, index, "kept by the slot");
         }
         if let Some(slot) = self.kept.get(index as usize) {
-            let old = std::mem::replace(&mut *slot.lock().unwrap_or_else(|e| e.into_inner()), resource);
+            use crate::opt56::texture56 as tx;
+            use windows::core::Interface;
+            let mut kept = tx::lock(slot, tx::Lock::Slot);
+            let candidate = crate::opt56::retain_here();
+            let same = (candidate || tx::active())
+                && crate::opt56::same_resource(&kept, &resource, |a, b| a.as_raw() == b.as_raw());
+            tx::record(|m| {
+                m.keeps += 1;
+                m.same_keep += u64::from(same);
+            });
+            if candidate && same {
+                // Opt59. Keep the original strong reference. Descriptor writes,
+                // shifts and generations outside keep must still run.
+                drop(kept);
+                tx::record(|m| m.saved_retire += 1);
+                return;
+            }
+            let old = std::mem::replace(&mut *kept, resource);
+            drop(kept);
             // A running submission may still read the old resource through
             // this slot.
             if let Some(old) = old {
+                let start = tx::clock();
                 crate::host::retire(old);
+                tx::elapsed(start, |m, us| {
+                    m.retires += 1;
+                    m.retire_us += us;
+                    if same {
+                        m.same_retire += 1;
+                        m.same_retire_us += us;
+                    }
+                });
             }
         }
     }
@@ -1711,7 +1760,7 @@ impl HostHeap {
         }
         let stripe = &self.made_locks[self.stripes.at(index)].0;
         #[cfg(not(feature = "diagnostics"))]
-        let _made_guard = stripe.lock().unwrap_or_else(|e| e.into_inner());
+        let _made_guard = crate::opt56::texture56::lock(stripe, crate::opt56::texture56::Lock::Slot);
         // For a draw, the wait is timed only when another thread holds
         // the lock.
         #[cfg(feature = "diagnostics")]
@@ -2001,6 +2050,7 @@ impl HostHeap {
             #[cfg(feature = "diagnostics")]
             self.set_null_why(index, Some(crate::nullviews::last()).filter(|&w| w != crate::nullviews::NOT_FILLED).unwrap_or(0));
             if !skip_keep_none {
+                crate::opt56::texture56::descriptor_write();
                 self.keep(index, kept.flatten());
             }
         }

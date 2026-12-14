@@ -96,7 +96,7 @@ fn calibrations() -> Option<([(u64, u64, u64); 2], u64)> {
         .then_some((clocks, qhz as u64))
 }
 
-pub(super) fn report(window: u8, frames: f64) {
+pub(super) fn report(window: u8, frames: f64) -> bool {
     let Intervals {
         lists: [a, b],
         dropped,
@@ -119,6 +119,7 @@ pub(super) fn report(window: u8, frames: f64) {
         times[1],
         times[2]
     );
+    dropped == 0 && times[0].is_finite() && times[0] > 0.
 }
 
 #[test]

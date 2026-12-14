@@ -160,7 +160,7 @@ struct Frame {
 }
 static LAST: Mutex<Option<Tail>> = Mutex::new(None);
 pub(crate) fn submitted(t: Tail) {
-    if diagnose() {
+    if diagnose() && !crate::opt56::diagnose() {
         let mut last = LAST.lock().unwrap_or_else(|e| e.into_inner());
         if last.is_none_or(|l| l.arrival < t.arrival) {
             *last = Some(t)
@@ -205,6 +205,10 @@ fn history() -> &'static Mutex<History> {
     })
 }
 pub(crate) fn present(us: u32) {
+    if crate::opt56::diagnose() {
+        crate::opt57::present(us);
+        return;
+    }
     let t = LAST
         .lock()
         .unwrap_or_else(|e| e.into_inner())
@@ -223,7 +227,7 @@ pub(crate) fn present(us: u32) {
 pub(crate) fn report(report: u64) {
     // Emit after releasing our own locks. Context rows include the most
     // recent completed submission, not necessarily the one rendering f.
-    if diagnose() {
+    if diagnose() && !crate::opt56::diagnose() {
         let rows = {
             let mut h = history().lock().unwrap_or_else(|e| e.into_inner());
             if h.post == 0 {

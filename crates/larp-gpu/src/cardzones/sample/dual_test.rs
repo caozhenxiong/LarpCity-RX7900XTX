@@ -208,3 +208,42 @@ fn opt55_scoring_does_not_capture() {
         assert!(!active());
     }
 }
+
+#[test]
+#[ignore = "run alone on RX 7900 XTX with Opt60 diagnostic switches"]
+fn opt60_late_capture_on_both_device_queues() {
+    larp_core::logging::init();
+    let host = crate::host::host().expect("D3D12 device");
+    assert!(super::opt60::enabled() && crate::opt56::capture());
+    assert!(requested() && paged() && !active() && !times());
+    // SAFETY: each queue signals its own live test fence.
+    let fences: [ID3D12Fence; 2] = std::array::from_fn(|_| unsafe {
+        host.device.CreateFence(0, D3D12_FENCE_FLAG_NONE).unwrap()
+    });
+    let mut observed = Vec::new();
+    for report in 1..=55 {
+        for _ in 0..125 {
+            super::present55(40_000);
+        }
+        if active() {
+            observed.push(report);
+            for queue in [GRAPHICS, COMPUTE] {
+                let list = host.new_list().unwrap();
+                crate::cardzones::title_records(Some("phase 19: indirect lighting"));
+                for i in 0..16 {
+                    mark(&list, 1 + i % 2, || Cow::Borrowed(SHADER[queue]));
+                }
+                list.close();
+                host.run_own_on_queue_for_test(queue, &list.list, &fences[queue], report).unwrap();
+                wait_for_signal(&fences[queue], report);
+                landed(queue, &list, Sending::default());
+                assert_eq!(list.zones.marks().marks.len(), 16);
+            }
+            clock(125., [0.; 6]);
+        }
+        after_report(9700., 125., false);
+        assert!(SUMS.iter().all(|s| s.lock().unwrap().is_none()));
+    }
+    assert_eq!(observed, [4, 5, 16, 17, 25, 26, 43, 44]);
+    assert!(!active());
+}

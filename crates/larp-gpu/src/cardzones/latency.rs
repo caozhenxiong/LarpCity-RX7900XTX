@@ -142,6 +142,11 @@ pub(super) fn take_spill() -> [u64; 4] {
 static LONG: AtomicU64 = AtomicU64::new(0);
 static TOTAL: [AtomicU64; 3] = [const { AtomicU64::new(0) }; 3];
 
+// Read before report() takes the counters. This is a trigger hint only.
+pub(super) fn recent_requests() -> u64 {
+    TOTAL[0].load(Relaxed)
+}
+
 #[inline]
 fn peak(counter: &AtomicU64, value: u64) {
     if value > counter.load(Relaxed) {
@@ -247,7 +252,7 @@ pub fn opt36_stream(queued: u64, warmed_bytes: u64, reused_bytes: u64, skipped: 
     }
 }
 
-pub(super) fn report(seq: u64) {
+pub(super) fn report(seq: u64) -> u64 {
     if super::sample::tag() == "Opt40" {
         let [queued, warmed, reused, skipped, errors] = PREFETCH.each_ref().map(|v| v.swap(0, Relaxed));
         tracing::info!("Opt40 read_ahead report={seq} queued={queued} warmed={warmed} reused={reused} skipped={skipped} errors={errors}");
@@ -286,6 +291,7 @@ pub(super) fn report(seq: u64) {
         "{tag} stream report={seq} slow_frames={long} requests={requests} file_bytes={bytes} cached={cached} \
          skipped_cache_bytes={skipped} released_scratch_bytes={released}"
     );
+    requests
 }
 
 #[test]

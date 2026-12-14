@@ -1,0 +1,80 @@
+# Rebuild the runtime's bounded priority list. Baseline reproduces the fixed
+# pre-Opt56 history, without learning from Opt56 or current play sessions.
+param(
+    [Parameter(Mandatory=$true)][string]$HomeDir,
+    [switch]$InspectOnly,
+    [switch]$Baseline
+)
+$ErrorActionPreference = 'Stop'
+
+function Get-Opt60LocalDirectory([string]$Path) {
+    $item = Get-Item -LiteralPath $Path -Force
+    if (!$item.PSIsContainer -or $item.PSProvider.Name -ne 'FileSystem' -or
+        ($item.Attributes -band [IO.FileAttributes]::ReparsePoint)) {
+        throw "Expected an independent local directory for Opt60 hints."
+    }
+    $item.FullName
+}
+
+$root = Get-Opt60LocalDirectory $HomeDir
+$checks = Get-Opt60LocalDirectory (Join-Path $root 'checks')
+$versions = @(16,19,25,30,55)
+if (!$Baseline) { $versions += 56 }
+$files = @(foreach ($version in $versions) {
+    $path = Join-Path $checks "reference-Opt$version.log"
+    if (Test-Path -LiteralPath $path -PathType Leaf) {
+        $item = Get-Item -LiteralPath $path -Force
+        if (!($item.Attributes -band [IO.FileAttributes]::ReparsePoint)) { $item.FullName }
+    }
+})
+if (!$Baseline) {
+    # Use one name rule for both fresh and archived files. Exclude crash
+    # fragments, .log.err and incompatible switch combinations before ranking.
+    $logs = Get-Opt60LocalDirectory (Join-Path $root 'logs')
+    $name = '\Aplay-Opt60(?:(?:-Retain)?(?:-Diagnose(?:-NoReadback)?)?|-Rgp)(?:-[0-9]{8}-[0-9]{6}-[0-9]{3})?\.log\z'
+    $files += @(Get-ChildItem -LiteralPath $logs -File |
+        Where-Object { $_.Name -cmatch $name -and !($_.Attributes -band [IO.FileAttributes]::ReparsePoint) } |
+        Sort-Object -Property @{Expression='LastWriteTimeUtc';Descending=$true}, Name |
+        Select-Object -First 3 -ExpandProperty FullName)
+}
+
+# Only documented identifiers are emitted. Ignore compute, quad variants
+# and waits shorter than 250 ms. A second waiting thread is not a second PSO.
+$record = '\bwaited for its pipeline in play ms=([0-9]{1,8}) (?:made_by_this_thread=(?:true|false) )?compute=false (?:lasting=(?:true|false) )?' +
+          'shaders=\[(mesh|vertex) ([a-f0-9]{16})(?:, pixel ([a-f0-9]{16}))?\] (?:nth=[0-9]+ frame=[0-9]+ )?pso=([a-f0-9]{32}) quad=false(?: |$)'
+$seen = @{}
+foreach ($source in $files) {
+    foreach ($line in [IO.File]::ReadLines($source)) {
+        if (!$line.Contains('waited for its pipeline in play')) { continue }
+        $text = $line -replace '\x1b\[[0-9;]*m', ''
+        if ($text -cnotmatch $record) { continue }
+        $wait, $stage, $shader, $pixel, $key = [int]$Matches[1], $Matches[2], $Matches[3], $Matches[4], $Matches[5]
+        if ($wait -lt 250 -or ($seen.ContainsKey($key) -and $seen[$key].Wait -ge $wait)) { continue }
+        if ($stage -eq 'mesh' -and $pixel) { $hint = "$key $shader $pixel" }
+        elseif ($env:LARP_OPT36_PSO -ne '0') { $hint = "exact $key" }
+        else { continue }
+        $seen[$key] = [pscustomobject]@{Wait=$wait; Hint=$hint}
+    }
+}
+[string[]]$hints = @($seen.Values | Sort-Object -Property @{Expression='Wait';Descending=$true}, Hint |
+    Select-Object -First 24 -ExpandProperty Hint)
+Write-Host "Priority graphics pipelines from previous stalls: $($hints.Count) (sources=$($files.Count), baseline=$Baseline)"
+if ($InspectOnly) { return }
+
+$cache = Get-Opt60LocalDirectory (Join-Path $root 'cache')
+$dir = Get-Opt60LocalDirectory (Join-Path $cache 'pipelines')
+$dest = Join-Path $dir 'opt17-hints.txt'
+$temp = Join-Path $dir ("opt17-" + [guid]::NewGuid().ToString('N') + '.tmp')
+try {
+    [IO.File]::WriteAllLines($temp, $hints, [Text.Encoding]::ASCII)
+    if ([IO.File]::Exists($dest)) {
+        if ((Get-Item -LiteralPath $dest -Force).Attributes -band [IO.FileAttributes]::ReparsePoint) {
+            throw 'Invalid priority list destination.'
+        }
+        [IO.File]::Replace($temp, $dest, [NullString]::Value)
+    } else {
+        [IO.File]::Move($temp, $dest)
+    }
+} finally {
+    if ([IO.File]::Exists($temp)) { [IO.File]::Delete($temp) }
+}

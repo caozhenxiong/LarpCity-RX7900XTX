@@ -154,6 +154,14 @@ impl Timeline {
             return;
         }
         let end = crate::host::now_us();
+        crate::opt57::released(crate::opt57::Marks {
+            id: self.id,
+            submit: self.arrival,
+            lock_begin: self.waiting,
+            locked: self.locked,
+            ready: self.ready,
+            released: end,
+        });
         let hold = end - self.locked;
         let wait = self.locked - self.waiting;
         let work = [

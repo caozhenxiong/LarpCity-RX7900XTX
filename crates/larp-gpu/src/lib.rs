@@ -123,6 +123,11 @@ mod safecopy;
 mod opt40;
 pub mod opt47;
 pub mod opt55;
+pub(crate) mod opt56;
+pub(crate) mod opt57;
+pub(crate) mod opt58;
+pub use opt56::flush_opt56;
+pub use opt57::flush_opt57;
 mod staging;
 #[cfg(feature = "diagnostics")]
 mod nullviews;

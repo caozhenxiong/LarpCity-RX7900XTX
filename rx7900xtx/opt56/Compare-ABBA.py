@@ -1,0 +1,231 @@
+"""Compare four clean runs in A-B-B-A order. Stems omit .run.txt etc.
+
+--range START END uses elapsed seconds from the first eligible window's
+estimated start. Include only complete windows in this preselected range.
+The route includes intermediate low-draw windows, qualified follows the
+Opt55 >=5000 draws convention. Choose comparable routes before looking at
+the numbers. Deltas are B minus A in native units, not significance tests.
+"""
+
+import argparse
+import csv
+import datetime as dt
+import hashlib
+import math
+import re
+import sys
+from pathlib import Path
+
+ANSI = re.compile(r"\x1b\[[\d;]*m")
+HOST = re.compile(r"^(\S+Z)\s+.*larp_gpu::host: ([\d.]+) fps, .*?, (\d+) draws/frame;")
+NAMES = ("A1", "B1", "B2", "A2")
+SHARED = ("build", "settings", "opt47", "opt55", "cache_mib", "frame_rate", "stream_budget", "workers")
+
+
+def require(ok, msg):
+    if not ok:
+        raise ValueError(msg)
+
+
+def unique(items, key):
+    result = {}
+    for row in items:
+        k = row[key]
+        require(k and k not in result, f"empty or repeated {key} {k!r}")
+        result[k] = row
+    return result
+
+
+def read(stem, expected):
+    def text(ext):
+        return Path(str(stem) + "." + ext).read_text(encoding="utf-8-sig")
+
+    def rows(ext):
+        return csv.DictReader(text(ext + ".csv").splitlines())
+
+    require("recovered" not in Path(stem).name.lower(), "recovered run")
+    meta = {}
+    for line in text("run.txt").splitlines():
+        name, sep, val = line.partition("=")
+        require(sep and name not in meta and val.strip(), "invalid or duplicate run field")
+        meta[name] = val.strip().lower()
+    # Opt60 varies only mip preparation. All other switches, shader
+    # settings and the exact warmup plan must be identical across the pair.
+    prepared = expected == "prepare"
+    if prepared:
+        require(meta.get("edition") == "60", "Opt60 preparation requires an Opt60 run")
+        expected = "base"
+    if meta.get("edition") == "60":
+        require(expected == "base" and meta.get("mip59") == str(int(prepared))
+                and meta.get("sample60") == "0" and meta.get("mirror59") in {"0", "1"}
+                and meta.get("learnpso") in {"0", "1"}
+                and re.fullmatch("[0-9a-f]{64}", meta.get("hints_sha256","")), "wrong Opt60 trial")
+    trial = expected == "retain"
+    required = dict(profile=expected, case="retain" if trial else "default", diagnose="0",
+                    readback="0", rgp="false", exit_code="0", cache_mib="1024",
+                    frame_rate="60", stream_budget="default", workers="5", opt55="255", opt47="126")
+    require(all(meta.get(k) == v for k, v in required.items()), "wrong profile, incomplete exit or settings")
+    require(meta.get("recovered", "0") in ("0", "false"), "recovered run")
+    for k, n in (("run", 32), ("build", 64), ("settings", 64)):
+        require(re.fullmatch(f"[0-9a-f]{{{n}}}", meta[k]), f"invalid {k}")
+
+    log = ANSI.sub("", text("log"))
+    require("title: ending (suspended)" in log and not re.search(
+        r" GPU sample begin|\sERROR\s|panicked at|Opt5[78] (timeline|capture) ", log),
+        "missing clean shutdown, sampling or error in log")
+    for label, fields in {
+        "Opt47": dict(enabled=meta["opt47"], supported="true"),
+        "Opt55": dict(enabled=meta["opt55"], supported="true", diagnostic="false", cache_mb="1024"),
+        "Opt56": dict(profile=expected, diagnose="0", capture="0", retain=str(int(trial))),
+    }.items():
+        hits = re.findall(rf"{label} policy ([^\r\n]+)", log)
+        require(len(hits) == 1, f"missing or repeated {label} policy")
+        policy = dict(re.findall(r"(\w+)=(\S+)", hits[0].lower()))
+        require(all(policy.get(k) == v for k, v in fields.items()), f"inactive or different {label} policy")
+
+    if meta.get("edition") == "60":
+        for name, key in (("prepare", "mip59"), ("mirror", "mirror59")):
+            states = re.findall(rf"\bOpt59 {name} report=\d+ enabled=([01])\b", log)
+            require(states and all(v == meta[key] for v in states), "Opt59 runtime mismatch")
+    win = unique(rows("windows"), "endUTC")
+    queues = unique((q for q in rows("queues") if q["queue"] == "0"), "report")
+    stream = unique(rows("stream"), "report")
+    require(queues and queues.keys() == stream.keys(), "stream or queue reports incomplete")
+    raw_stream = re.findall(r"Opt40 stream report=(\d+) .*?requests=(\d+)", log)
+    raw_queue = re.findall(r"Opt40 queues report=(\d+) queue=0 frames=(\d+) draws=(\d+) "
+                           r"sampling=(\d+) transition=(\w+)", log)
+    require(len(raw_queue) == len(raw_stream) == len(queues), "missing or repeated raw reports")
+    frame_times = []
+    pending = None
+    for line in log.splitlines():
+        if " present_us [" in line:
+            require(pending is None, "unmatched frame times")
+            pending = list(map(int, line.split(" present_us [", 1)[1].split("]", 1)[0].split(",")))
+        m = HOST.match(line)
+        if m:
+            require(pending and min(pending) >= 0, "missing frame times")
+            frame_times.append((m[1][:23] + "Z", float(m[2]), int(m[3]), pending))
+            pending = None
+    require(pending is None and len(frame_times) == len(queues), "incomplete frame windows")
+    selected, start, last, seen = [], None, 0, set()
+    for i, (key, fps, draws, us) in enumerate(frame_times, 1):
+        q, s = queues[str(i)], stream[str(i)]
+        when = dt.datetime.fromisoformat(key.replace("Z", "+00:00")).timestamp()
+        n = int(q["frames"])
+        require(when > last and q["endUTC"] == s["endUTC"] == key and int(q["draws"]) == draws
+                and q["sampling"] == "0" and raw_stream[i-1] == (str(i), s["requests"])
+                and raw_queue[i-1] == tuple(q[k] for k in ("report", "frames", "draws", "sampling", "transition")),
+                f"mismatched or sampled report {i}")
+        last = when
+        require(fps > 0 and (n == len(us) or (i == 1 and n == len(us) + 1)), f"bad frame count {i}")
+        seconds = n / fps
+        w = win.get(key)
+        if draws >= 5000:
+            require(w is not None, f"missing eligible window {i}")
+            seen.add(key)
+            require(int(w["frames"]) == n and int(w["draws"]) == draws and float(w["fps"]) == fps
+                    and abs(float(w["estSeconds"]) - seconds) <= 0.0001, f"wrong window data {i}")
+            require([w[k].lower() for k in ("fsrRuntime", "fsrMaxRender", "fsrMaxOutput", "configuredMode",
+                                             "configuredFrameGeneration")] ==
+                    ["4.1.2", "2560x1440", "3840x2160", "quality", "off"], "different rendering settings")
+            seconds = float(w["estSeconds"])
+        if n != len(us) or q["transition"].lower() != "false":
+            continue
+        if start is None:
+            if draws < 5000 or (len(seen) == 1 and max(us) >= 500_000):
+                continue
+            start = when - seconds
+        selected.append((when - start - seconds, when - start, draws, int(s["requests"]) / seconds,
+                         seconds, us, w))
+    require(selected and seen == win.keys(), "empty run or extra CSV windows")
+    digest = hashlib.sha256(str([r[5] for r in selected]).encode("ascii")).digest()
+    return meta, start, last, digest, selected
+
+
+GROUPS = {
+    "route": lambda d, r: True,
+    "qualified": lambda d, r: d >= 5000,
+    "medium": lambda d, r: 5000 <= d < 9000,
+    "heavy": lambda d, r: d >= 9000,
+    "heavy_high": lambda d, r: d >= 9000 and r >= 3000,
+    "heavy_low": lambda d, r: d >= 9000 and r < 1500,
+}
+
+
+def stats(rows):
+    if not rows:
+        return {}
+    times = sorted(us for w in rows for us in w[5])
+    seconds = sum(w[4] for w in rows)
+    n = len(times)
+    slow = times[-math.ceil(n / 100):]
+    require(sum(slow) > 0, "invalid frame times")
+    values = dict(windows=len(rows), frames=n, seconds=seconds, fps=n / seconds,
+                  mean_ms=seconds * 1000 / n, low1_fps=1e6 * len(slow) / sum(slow),
+                  p99_ms=times[math.ceil(.99 * n) - 1] / 1000,
+                  within_33333us_pct=100 * sum(t <= 33333 for t in times) / n,
+                  ge50_per_min=60 * sum(t >= 50000 for t in times) / seconds,
+                  ge100_per_min=60 * sum(t >= 100000 for t in times) / seconds)
+    for field, agg in (("prepMs", None), ("systemMarginMinMiB", min), ("gameDedicatedMaxMiB", max)):
+        if all(r[6] and r[6].get(field) for r in rows):
+            nums = [float(r[6][field]) for r in rows]
+            require(all(map(math.isfinite, nums)), "invalid telemetry")
+            values[field] = agg(nums) if agg else sum(v * len(r[5]) for v, r in zip(nums, rows)) / n
+    return values
+
+
+def compare(stems, span=None):
+    opt60 = "edition=60" in Path(str(stems[0]) + ".run.txt").read_text(encoding="utf-8-sig").splitlines()
+    trial = "prepare" if opt60 else "retain"
+    runs = [read(s, mode) for s, mode in zip(stems, ("base", trial, trial, "base"), strict=True)]
+    require(all(("edition" in m) == opt60 for m, *_ in runs), "mixed editions")
+    if opt60:
+        keys = ("edition", "learnpso", "mirror59", "hints_sha256")
+        require(len({tuple(r[0][k] for k in keys) for r in runs}) == 1, "different switches or warmup lists")
+    require(len({m["run"] for m, *_ in runs}) == len({r[3] for r in runs}) == 4, "duplicate run or samples")
+    require(len({tuple(r[0][k] for k in SHARED) for r in runs}) == 1, "different builds/settings")
+    require(all(x[2] < y[1] for x, y in zip(runs, runs[1:])), "overlapping or unordered runs")
+    if span:
+        a, b = span
+        require(0 <= a < b and all(r[4][-1][1] >= b - .001 for r in runs), "range outside one or more runs")
+    output = []
+    for group, keep in GROUPS.items():
+        values = [stats([w for w in r[4] if keep(w[2], w[3])
+                         and (not span or (w[0] >= a - .001 and w[1] <= b + .001))]) for r in runs]
+        require(group != "route" or all(values), "no full windows in selected range")
+        for metric in dict.fromkeys(["windows", *(k for v in values for k in v)]):
+            row = [v.get(metric) for v in values]
+            args, flag = [None] * 4, "missing"
+            if None not in row:
+                a1, b1, b2, a2 = row
+                d1, d2, drift = b1 - a1, b2 - a2, a2 - a1
+                args = [d1, d2, (d1 + d2) / 2, drift]
+                flag = ("mixed_or_flat" if d1 * d2 <= 0 else
+                        "within_A_drift" if min(abs(d1), abs(d2)) <= abs(drift) else "same_direction")
+            output.append([group, metric, *(round(x, 5) if x is not None else "" for x in row + args), flag])
+    return output
+
+
+def main():
+    ap = argparse.ArgumentParser(description=__doc__)
+    ap.add_argument("stems", nargs=4, metavar="STEM")
+    ap.add_argument("--range", nargs=2, type=float, metavar=("START", "END"))
+    ap.add_argument("--out", type=Path, help="new CSV file (default stdout)")
+    args = ap.parse_args()
+    try:
+        result = compare(args.stems, args.range)
+        stream = args.out.open("x", encoding="utf-8-sig", newline="") if args.out else sys.stdout
+        try:
+            writer = csv.writer(stream, lineterminator="\n")
+            writer.writerow(["group", "metric", *NAMES, "B1_minus_A1", "B2_minus_A2", "paired_delta",
+                             "A2_minus_A1", "direction_only"])
+            writer.writerows(result)
+        finally:
+            if args.out:
+                stream.close()
+    except (OSError, KeyError, TypeError, ValueError, csv.Error) as exc:
+        ap.error(str(exc))
+
+
+if __name__ == "__main__":
+    main()

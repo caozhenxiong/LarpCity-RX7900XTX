@@ -169,11 +169,49 @@ fn shader_heaps_change(f: impl FnOnce(&mut Vec<(u64, u64, usize)>)) {
 
 /// The shader-visible heap holding `handle`, and the descriptor's index.
 fn shader_slot<'a>(handle: u64) -> Option<(&'a Heap, u32)> {
+    shader_slot_in(handle, None)
+}
+
+// Local to a single ordered drain. Only cache the range index. Each
+// lookup still acquires the current immutable heap list. No heap pointer,
+// descriptor contents or host state is retained from the previous lookup.
+#[derive(Default)]
+struct MirrorLookup {
+    table: usize,
+    index: usize,
+    hits: u64,
+}
+
+impl MirrorLookup {
+    fn find(&mut self, ranges: &[(u64, u64, usize)], handle: u64) -> Option<usize> {
+        // Published snapshots live for the run. If addresses overlap we
+        // must still pick the first match, exactly like shader_slot.
+        let key = ranges.as_ptr() as usize;
+        if self.table == key
+            && let Some(&(start, end, at)) = ranges.get(self.index)
+            && (start..end).contains(&handle)
+        {
+            self.hits += 1;
+            return Some(at);
+        }
+        let i = ranges.iter().position(|&(lo, hi, _)| (lo..hi).contains(&handle))?;
+        let (start, end, at) = ranges[i];
+        if ranges[..i].iter().all(|&(lo, hi, _)| hi <= start || lo >= end) {
+            self.table = key;
+            self.index = i;
+        }
+        Some(at)
+    }
+}
+
+#[inline]
+fn shader_slot_in<'a>(handle: u64, lookup: Option<&mut MirrorLookup>) -> Option<(&'a Heap, u32)> {
     // SAFETY: null, or a list published for the run.
     let heaps = unsafe { SHADER_HEAPS_READ.load(std::sync::atomic::Ordering::Acquire).as_ref() }?;
-    let &(_, _, at) = heaps
-        .iter()
-        .find(|&&(start, end, _)| (start..end).contains(&handle))?;
+    let at = match lookup {
+        Some(cache) => cache.find(heaps, handle)?,
+        None => heaps.iter().find(|&&(start, end, _)| (start..end).contains(&handle))?.2,
+    };
     // SAFETY: a heap is in the list until it is dropped, and the title
     // writes no descriptor into a heap it is releasing ([`SHADER_HEAPS_READ`]).
     let heap = unsafe { &*(at as *const Heap) };
@@ -183,7 +221,12 @@ fn shader_slot<'a>(handle: u64) -> Option<(&'a Heap, u32)> {
 /// Makes the host descriptor for what the title wrote at `handle`, if it
 /// is in a shader-visible heap.
 fn mirror(handle: u64, by: host::By) {
-    let Some((heap, index)) = shader_slot(handle) else {
+    mirror_in(handle, by, None);
+}
+
+#[inline]
+fn mirror_in(handle: u64, by: host::By, lookup: Option<&mut MirrorLookup>) {
+    let Some((heap, index)) = shader_slot_in(handle, lookup) else {
         return;
     };
     // The host heap is there (it is published once, after the writes that
@@ -216,6 +259,37 @@ fn mirror(handle: u64, by: host::By) {
 /// slot is made null).
 pub(crate) fn mirror_now(handle: u64) {
     mirror(handle, host::By::Drain);
+}
+
+pub(crate) fn mirror_drain(handles: Vec<u64>) {
+    if handles.is_empty() {
+        return;
+    }
+    if crate::opt56::mirror_enabled() {
+        let mut lookup = MirrorLookup::default();
+        for handle in handles {
+            mirror_in(handle, host::By::Drain, Some(&mut lookup));
+        }
+        crate::opt56::texture56::record(|m| m.mirror_lookup_hits += lookup.hits);
+    } else {
+        for handle in handles {
+            mirror_now(handle);
+        }
+    }
+}
+
+#[test]
+fn opt59_mirror_lookup_respects_overlap_generation_and_order() {
+    let first = [(1, 8, 1), (5, 14, 2), (14, 20, 3)];
+    let second = [(1, 8, 7), (5, 14, 8), (14, 20, 9)];
+    let mut cursor = MirrorLookup::default();
+    for ranges in [&first, &second, &first] {
+        for handle in [7, 8, 6, 11, 15, 14, 20, 0, 1, 1, 16] {
+            let expected = ranges.iter().find(|&&(lo, hi, _)| (lo..hi).contains(&handle));
+            assert_eq!(cursor.find(ranges, handle), expected.map(|r| r.2));
+        }
+    }
+    assert!(cursor.hits > 0);
 }
 
 /// The title is about to give the view slot at `handle` back to its pool

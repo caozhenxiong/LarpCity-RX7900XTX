@@ -7614,6 +7614,27 @@ impl State {
         let recorded = self.record_before(list, kind == DISPATCH, || {
             format!("indirect kind {kind} max {max} stride {stride} at {arguments:#x}{}", if parts.is_some() { " in parts" } else { "" })
         });
+        // Observe the final argument location only after a successful bind.
+        // Count one logical call, even when the host issues four commands.
+        let light58 = if kind == DISPATCH && crate::cardzones::sample::active() && crate::opt56::diagnose() {
+            p.stages.first().and_then(|s| {
+                crate::opt58::begin(
+                    list,
+                    s.shader.hash.as_str(),
+                    bounded,
+                    at,
+                    crate::opt58::Layout {
+                        split: parts.is_some(),
+                        stride,
+                        max,
+                        counted: counter.is_some(),
+                        fallback: based.is_some() && exempt.is_none() && parts.is_none(),
+                    },
+                )
+            })
+        } else {
+            None
+        };
         // SAFETY: an open list with everything set; the scratch buffer and
         // host copies are kept alive by the list, and the signature is cached.
         unsafe {
@@ -7637,6 +7658,9 @@ impl State {
                 crate::cardzones::issued(list, self.host_pipeline, crate::cardzones::Call::Indirect);
             }
         };
+        if let Some(pair) = light58 {
+            pair.finish(list);
+        }
         #[cfg(feature = "diagnostics")]
         crate::passrec::after(list, recorded);
         #[cfg(feature = "diagnostics")]

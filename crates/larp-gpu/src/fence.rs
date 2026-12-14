@@ -188,6 +188,7 @@ impl Fence {
         let waiters = self.waiters.lock().unwrap_or_else(|e| e.into_inner());
         #[cfg(test)]
         self.blocked.fetch_add(1, Ordering::Relaxed);
+        let _wait57 = crate::opt57::waiting(crate::opt57::Wait::Fence);
         let _waiters = self
             .changed
             .wait_while(waiters, |_| self.value.load(Ordering::Acquire) < value)

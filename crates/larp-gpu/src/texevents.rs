@@ -100,8 +100,10 @@ use std::sync::{Arc, Mutex, OnceLock};
 use windows::Win32::Graphics::Direct3D12::*;
 
 use crate::descriptor::View;
+use crate::opt56::texture56 as tx56;
 
 mod opt55;
+pub(crate) mod opt59;
 pub(crate) use opt55::{Api55, PageLease, api55, report55};
 use opt55::Source;
 
@@ -437,6 +439,9 @@ pub(crate) struct Hosted {
     /// The texture and its bytes on the card, once made; `None` inside:
     /// the host had no memory for it.
     made: OnceLock<Option<(ID3D12Resource, u64)>>,
+    /// A storage worker is preparing a private resource or its upload is queued.
+    /// No reader of the actual texture waits on this flag.
+    preparing: AtomicBool,
     /// The kind of event that made it (not [`AGAIN`]), or [`MIP_HANDLE`].
     kind: usize,
     /// It has had a drain: it is in the shader-read state.
@@ -517,6 +522,7 @@ impl Hosted {
             desc,
             title: shape.desc,
             made: OnceLock::new(),
+            preparing: AtomicBool::new(false),
             kind,
             ready: AtomicBool::new(false),
             sent: AtomicU64::new(0),
@@ -576,32 +582,64 @@ impl Hosted {
     /// that asks while another makes it waits for that one's). `None`:
     /// the host had no memory for it, and has none at any later ask.
     pub(crate) fn texture(&self, by: Maker) -> Option<&ID3D12Resource> {
-        self.made
+        self.texture_from(by, false, None)
+    }
+
+    pub(crate) fn mip_texture(&self, prepared: Option<&opt59::Prepared>) -> Option<&ID3D12Resource> {
+        self.texture_from(Maker::Drain, true, prepared)
+    }
+
+    /// Common creation path. No publication, accounting or negative caching
+    /// until an actual request wins the OnceLock below.
+    fn allocate_texture(&self, sample: bool, query_us: &mut u64) -> Option<(ID3D12Resource, u64)> {
+        let _zone = larp_tracy::zone!("texture events: a host texture for the placement");
+        let host = crate::host::host()?;
+        let texture = crate::resource::placed_host_texture(&self.title)?;
+        let start = sample.then(crate::host::now_us);
+        // SAFETY: plain queries on a live resource and device.
+        let (made, bytes) = unsafe {
+            let made = texture.GetDesc();
+            (made, host.device.GetResourceAllocationInfo(0, &[made]).SizeInBytes)
+        };
+        if let Some(start) = start {
+            *query_us = crate::host::now_us().saturating_sub(start);
+        }
+        // What the footprints go by ([`footprints`]).
+        let d = &self.desc;
+        let unlike = (made.Dimension, made.Width, made.Height, made.DepthOrArraySize, made.MipLevels)
+            != (d.Dimension, d.Width, d.Height, d.DepthOrArraySize, d.MipLevels)
+            || (made.Format, made.SampleDesc.Count) != (d.Format, d.SampleDesc.Count);
+        if unlike && MADE_UNLIKE.fetch_add(1, Relaxed) == 0 {
+            tracing::error!(
+                ?made,
+                described = ?d,
+                "texture events: a host texture was made with another description than the one its levels' \
+                 footprints were worked out from (said once; counted)"
+            );
+        }
+        Some((texture, bytes))
+    }
+
+    fn texture_from(&self, by: Maker, mip: bool, prepared: Option<&opt59::Prepared>) -> Option<&ID3D12Resource> {
+        let sample = tx56::active();
+        let known = sample && self.made.get().is_some();
+        let before = (sample && !known).then(crate::host::now_us);
+        let mut own = None;
+        let mut query_us = 0;
+        let mut hit = false;
+        let made = self.made
             .get_or_init(|| {
-                let _zone = larp_tracy::zone!("texture events: a host texture for the placement");
-                let host = crate::host::host()?;
-                let Some(texture) = crate::resource::placed_host_texture(&self.title) else {
-                    NOT_MADE.fetch_add(1, Relaxed);
-                    return None;
+                let (texture, bytes) = if let Some(pair) = prepared.and_then(|p| p.take(self)) {
+                    hit = true;
+                    pair
+                } else {
+                    own = sample.then(crate::host::now_us);
+                    let Some(pair) = self.allocate_texture(sample, &mut query_us) else {
+                        NOT_MADE.fetch_add(1, Relaxed);
+                        return None;
+                    };
+                    pair
                 };
-                // SAFETY: plain queries on a live resource and device.
-                let (made, bytes) = unsafe {
-                    let made = texture.GetDesc();
-                    (made, host.device.GetResourceAllocationInfo(0, &[made]).SizeInBytes)
-                };
-                // What the footprints go by ([`footprints`]).
-                let d = &self.desc;
-                let unlike = (made.Dimension, made.Width, made.Height, made.DepthOrArraySize, made.MipLevels)
-                    != (d.Dimension, d.Width, d.Height, d.DepthOrArraySize, d.MipLevels)
-                    || (made.Format, made.SampleDesc.Count) != (d.Format, d.SampleDesc.Count);
-                if unlike && MADE_UNLIKE.fetch_add(1, Relaxed) == 0 {
-                    tracing::error!(
-                        ?made,
-                        described = ?d,
-                        "texture events: a host texture was made with another description than the one its levels' \
-                         footprints were worked out from (said once; counted)"
-                    );
-                }
                 ALIVE[0].fetch_add(1, Relaxed);
                 ALIVE[1].fetch_add(bytes, Relaxed);
                 let sized = &ALIVE_BY[size_class(bytes)];
@@ -610,9 +648,26 @@ impl Hosted {
                 MADE[self.kind].fetch_add(1, Relaxed);
                 MADE_BY[by as usize].fetch_add(1, Relaxed);
                 Some((texture, bytes))
-            })
-            .as_ref()
-            .map(|(texture, _)| texture)
+            });
+        if known || hit {
+            tx56::record(|m| m.already += 1);
+        } else if own.is_some() {
+            tx56::elapsed(own, |m, us| {
+                m.initialized += 1;
+                m.init_us += us;
+                m.failed += u64::from(made.is_none());
+                opt59::initialized(mip, us, query_us, made.is_none());
+            });
+        } else {
+            // The OnceLock filled between observation and return. This
+            // includes races won just before get_or_init, not proven waits.
+            tx56::elapsed(before, |m, us| {
+                m.other_init += 1;
+                m.other_init_us += us;
+                opt59::raced(mip, us);
+            });
+        }
+        made.as_ref().map(|(texture, _)| texture)
     }
 
     /// The texture if it was made.
@@ -793,7 +848,7 @@ impl Registry {
 static REGISTRY: Mutex<Option<Registry>> = Mutex::new(None);
 
 fn with_registry<R>(f: impl FnOnce(&mut Registry) -> R) -> R {
-    let mut g = REGISTRY.lock().unwrap_or_else(|e| e.into_inner());
+    let mut g = tx56::lock(&REGISTRY, tx56::Lock::Registry);
     f(g.get_or_insert_with(Registry::default))
 }
 
@@ -860,10 +915,17 @@ fn read_late(late: &Late, by_drain: bool, wait: bool) -> bool {
                 return false;
             }
             let started = crate::opt55::enabled(48).then(std::time::Instant::now);
+            let wait57 = crate::opt57::waiting(crate::opt57::Wait::Worker);
             state = late.settled.wait_while(state, |b| matches!(b, Bytes::Reading))
                 .unwrap_or_else(|e| e.into_inner());
+            drop(wait57);
             if let Some(started) = started {
-                opt55::waits(started.elapsed().as_micros() as u64);
+                let us = started.elapsed().as_micros() as u64;
+                opt55::waits(us);
+                tx56::record(|m| {
+                    m.worker_waits += 1;
+                    m.worker_wait_us += us;
+                });
             }
         }
         if !matches!(*state, Bytes::Waiting) {
@@ -871,7 +933,12 @@ fn read_late(late: &Late, by_drain: bool, wait: bool) -> bool {
         }
         *state = Bytes::Reading;
     }
+    let read = tx56::clock();
     read_claimed(late, by_drain);
+    tx56::elapsed(read, |m, us| {
+        m.take_reads += 1;
+        m.take_read_us += us;
+    });
     true
 }
 
@@ -945,6 +1012,7 @@ fn read_claimed(late: &Late, by_drain: bool) {
     });
     if let Some(start) = start {
         opt55::read(by_drain, start.elapsed().as_micros() as u64, detile_us);
+        tx56::record(|m| m.detile_us += detile_us);
     }
     let counted = if by_drain { 0 } else { f.total };
     if !settle(Bytes::Read(detiled.then_some((buffer, offset)), counted)) {
@@ -1266,7 +1334,7 @@ fn upload_impl<R>(
 static QUEUE: Mutex<Option<Queue>> = Mutex::new(None);
 
 fn with_queue<R>(f: impl FnOnce(&mut Queue) -> R) -> R {
-    let mut g = QUEUE.lock().unwrap_or_else(|e| e.into_inner());
+    let mut g = tx56::lock(&QUEUE, tx56::Lock::Queue);
     f(g.get_or_insert_with(Queue::default))
 }
 
@@ -1923,7 +1991,7 @@ static HOLDING: AtomicU64 = AtomicU64::new(0);
 static HELD_MOST: [AtomicU64; 2] = [const { AtomicU64::new(0) }; 2];
 
 fn held() -> std::sync::MutexGuard<'static, BTreeMap<u64, Held>> {
-    HELD.lock().unwrap_or_else(|e| e.into_inner())
+    tx56::lock(&HELD, tx56::Lock::Held)
 }
 
 /// What [`hold`] decided for a making of a registry record.
@@ -2336,6 +2404,7 @@ pub(crate) fn due() -> Vec<u64> {
     let mut due = Vec::new();
     if HOLDING.load(Relaxed) > 0 {
         let mut held = held();
+        tx56::record(|m| m.scanned_due += held.len() as u64);
         due.extend(held.iter_mut().filter(|(_, h)| h.hosted.left.load(Relaxed) || h.hosted.copied_before_any_reader()).map(
             |(&handle, h)| {
                 h.due = true;
@@ -2387,23 +2456,29 @@ pub(crate) fn lingered(finished: u64) -> Vec<(u64, Arc<Hosted>)> {
     let holding = (HOLDING.load(Relaxed) > 0).then(held);
     let mut over = Vec::new();
     {
-        let mut all = LINGER.lock().unwrap_or_else(|e| e.into_inner());
+        let mut all = tx56::lock(&LINGER, tx56::Lock::Linger);
+        tx56::record(|m| m.scanned_linger += all.len() as u64);
         // A freed slot held on it stays until its hold ends ([`freed_held`]).
         let freed_holding = (FREED_COUNT.load(Relaxed) > 0).then(freed);
         let freed_held = |handle: &u64| freed_holding.as_ref().is_some_and(|f| f.contains_key(handle));
         let mut i = 0;
         while i < all.len() {
             let (number, since, handle, _) = &all[i];
-            if *number <= finished
-                && since + LINGER_FRAMES <= frame
-                && !holding.as_ref().is_some_and(|h| h.contains_key(handle))
-                && !freed_held(handle)
-            {
+            // Charge each retained slot to its first unmet condition only.
+            if *number > finished {
+                tx56::record(|m| m.by_fence += 1);
+            } else if since + LINGER_FRAMES > frame {
+                tx56::record(|m| m.by_age += 1);
+            } else if holding.as_ref().is_some_and(|h| h.contains_key(handle)) {
+                tx56::record(|m| m.by_held += 1);
+            } else if freed_held(handle) {
+                tx56::record(|m| m.by_freed += 1);
+            } else {
                 let (_, _, handle, hosted) = all.swap_remove(i);
                 over.push((handle, hosted));
-            } else {
-                i += 1;
+                continue;
             }
+            i += 1;
         }
     }
     drop(holding);
@@ -2411,6 +2486,7 @@ pub(crate) fn lingered(finished: u64) -> Vec<(u64, Arc<Hosted>)> {
         return over;
     }
     LINGERING.fetch_sub(over.len() as u64, Relaxed);
+    tx56::record(|m| m.linger_expired += over.len() as u64);
     with_registry(|r| {
         over.retain(|(handle, hosted)| {
             if r.lingering.get(handle).is_some_and(|(_, h)| Arc::ptr_eq(h, hosted)) {
@@ -2422,6 +2498,7 @@ pub(crate) fn lingered(finished: u64) -> Vec<(u64, Arc<Hosted>)> {
             !r.by_handle.contains_key(handle)
         });
     });
+    tx56::record(|m| m.linger_candidates += over.len() as u64);
     over
 }
 
@@ -2603,7 +2680,7 @@ static FREED_COUNT: AtomicU64 = AtomicU64::new(0);
 static FREED_MOST: [AtomicU64; 2] = [const { AtomicU64::new(0) }; 2];
 
 fn freed() -> std::sync::MutexGuard<'static, BTreeMap<u64, Freed>> {
-    FREED.lock().unwrap_or_else(|e| e.into_inner())
+    tx56::lock(&FREED, tx56::Lock::Held)
 }
 
 /// Whether the host slot of the title slot at `handle` keeps showing what
@@ -2741,6 +2818,7 @@ pub(crate) fn handle_sent(handle: u64, hosted: &Arc<Hosted>) {
         };
         std::mem::replace(shown, entry).hosted.leave();
         add(HANDLE_SENT, 1);
+        tx56::record(|m| m.shows_made += 1);
         true
     });
     if made {
@@ -3779,6 +3857,7 @@ impl Upload {
     pub(crate) fn copies(&self) -> Option<(&ID3D12Resource, Vec<(u32, D3D12_PLACED_SUBRESOURCE_FOOTPRINT)>)> {
         let (buffer, offset, shape) = self.from.as_ref()?;
         let f = shape.footprints.get()?.as_ref()?;
+        tx56::record(|m| m.drain_bytes += f.total);
         let copies = f
             .parts
             .iter()
@@ -3851,6 +3930,7 @@ pub(crate) fn take() -> Option<Drained> {
             let unread = |p: &&Pending| matches!(*p.late.state(), Bytes::Waiting | Bytes::Reading);
             q.uploads.iter().filter(unread).map(|p| p.late.clone()).collect()
         });
+        tx56::record(|m| m.unread += unread.len() as u64);
         if unread.len() > 1 && crate::opt55::enabled(51) {
             help_before_wait(&mut unread, |late, wait| read_late(late, true, wait));
         } else {
@@ -3870,7 +3950,7 @@ pub(crate) fn take() -> Option<Drained> {
         });
         match taken {
             Some(taken) => break taken?,
-            None => continue,
+            None => tx56::record(|m| m.take_retry += 1),
         }
     };
     add(DRAINS, 1);

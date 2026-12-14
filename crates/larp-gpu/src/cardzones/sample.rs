@@ -19,6 +19,7 @@ mod capture;
 #[cfg(test)]
 mod dual_test;
 pub(crate) mod observe;
+mod opt60;
 mod timeline;
 pub(super) use timeline::interval;
 
@@ -129,6 +130,8 @@ struct Run {
     heavy: u8,
     done: bool,
     trigger: Trigger,
+    sampler60: opt60::Sampler,
+    last_report56: Option<std::time::Instant>,
 }
 
 // Burst sampling for standalone diagnostics only. A busy region arms
@@ -143,6 +146,7 @@ struct Trigger {
     bursts: u8,
     cooldown: u8,
     valid: u8,
+    requested_bands: u8,
 }
 
 impl Trigger {
@@ -168,6 +172,32 @@ impl Trigger {
         self.remaining = 2 + u8::from(partial);
         self.armed = false;
         self.history = 0;
+    }
+
+    // A single route should have a chance to sample both quiet and busy
+    // stretches. Never label the next interval based on this prediction.
+    // Share the existing three bursts and two-window cooldown with the
+    // slow-frame trigger. Keep an idle interval for CPU-only observations.
+    fn step56(&mut self, draws: f64, requests_per_s: f64) -> Step {
+        let allowed = self.cooldown == 0 && self.remaining == 0 && self.bursts < 2;
+        let step = self.step(draws);
+        let band = if requests_per_s >= 3000. {
+            2
+        } else if requests_per_s > 0. && requests_per_s < 1500. {
+            1
+        } else {
+            0
+        };
+        if allowed && draws.is_finite() && draws >= 9000. && self.valid >= 3 && band != 0
+            && self.requested_bands & band == 0
+        {
+            self.requested_bands |= band;
+            if step == Step::Idle {
+                self.begin(false);
+                return Step::Begin;
+            }
+        }
+        step
     }
 
     fn step(&mut self, draws: f64) -> Step {
@@ -205,10 +235,14 @@ fn run() -> &'static std::sync::Mutex<Run> {
 }
 
 pub(crate) fn present55(us: u32) {
-    if !requested() || active() {
+    if !requested() || (active() && !opt60::enabled()) {
         return;
     }
     let mut state = run().lock().unwrap_or_else(|e| e.into_inner());
+    if opt60::enabled() {
+        state.sampler60.present(us);
+        return;
+    }
     if state.trigger.present(us) {
         tracing::info!(
             "{} GPU sample begin after={} reason=sustained_slow partial=1 burst={}",
@@ -289,8 +323,21 @@ impl Run {
 
     fn report(&mut self, draws: f64, frames: f64, transition: bool) {
         let Some(schedule) = mode() else { return };
+        let rate56 = if crate::opt56::diagnose() && !opt60::enabled() {
+            let now = std::time::Instant::now();
+            self.last_report56.replace(now).map(|last| {
+                let seconds = now.duration_since(last).as_secs_f64();
+                if seconds > 0. { super::latency::recent_requests() as f64 / seconds } else { 0. }
+            })
+        } else {
+            None
+        };
         if opt07() {
-            observe::report(draws, frames, transition);
+            let (report, requests, pairs) = observe::report(draws, frames, transition);
+            if opt60::enabled() {
+                self.sampler60.report(report, draws, frames, transition, requests, pairs);
+                return;
+            }
         }
         let load = if transition { 0.0 } else { draws };
         static STANDALONE: OnceLock<bool> = OnceLock::new();
@@ -303,7 +350,10 @@ impl Run {
                 return;
             }
             let partial = self.trigger.partial;
-            let step = self.trigger.step(load);
+            let step = match rate56 {
+                Some(rate) => self.trigger.step56(load, rate),
+                None => self.trigger.step(load),
+            };
             self.light = self.trigger.valid;
             if matches!(step, Step::Read | Step::Finish) {
                 self.sampled += 1;
@@ -408,6 +458,31 @@ impl Run {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn opt56_distinct_streaming_samples_share_the_existing_burst_budget() {
+        let mut t = Trigger::default();
+        for _ in 0..2 {
+            assert_eq!(t.step56(9500., 500.), Step::Idle);
+        }
+        assert_eq!(t.step56(9500., 500.), Step::Begin);
+        assert_eq!(t.step56(9500., 500.), Step::Read);
+        assert_eq!(t.step56(9500., 500.), Step::Finish);
+        for _ in 0..2 {
+            assert_eq!(t.step56(9500., 4000.), Step::Idle);
+        }
+        assert_eq!(t.step56(9500., 500.), Step::Idle);
+        assert_eq!(t.step56(9500., 4000.), Step::Begin);
+        assert_eq!(t.step56(9500., 4000.), Step::Read);
+        assert_eq!(t.step56(9500., 4000.), Step::Finish);
+        for _ in 0..15 {
+            assert_eq!(t.step56(9500., 4000.), Step::Idle);
+        }
+        for _ in 0..11 {
+            assert!(!t.present(42000));
+        }
+        assert!(t.present(42000));
+        assert_eq!(t.bursts, 3);
+    }
     #[test]
     fn opt48_sustained_slow_capture_is_bounded_and_can_rearm() {
         let mut t = Trigger::default();

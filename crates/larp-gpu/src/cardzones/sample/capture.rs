@@ -75,7 +75,7 @@ fn rank(window: u8, queue: usize, kind: &str, entries: HashMap<&str, Sum>, scale
     );
 }
 
-pub(super) fn emit(window: u8, frames: f64, draws: f64, transition: bool, missed: u64) {
+pub(super) fn emit(window: u8, frames: f64, draws: f64, transition: bool, missed: u64) -> bool {
     let tag = super::tag();
     let pages = PAGES.swap(0, Ordering::Relaxed);
     let alloc_failed = FAILURES.swap(0, Ordering::Relaxed);
@@ -92,6 +92,7 @@ pub(super) fn emit(window: u8, frames: f64, draws: f64, transition: bool, missed
          saved_vb={vb} saved_ib={ib} saved_words={words} merged_checks={checks} saved_signals={signals}"
     );
     let mut reported = false;
+    let mut graphics = false;
     for (queue, slot) in SUMS.iter().enumerate() {
         let Some(sums) = slot.lock().unwrap_or_else(|e| e.into_inner()).take() else {
             continue;
@@ -106,6 +107,7 @@ pub(super) fn emit(window: u8, frames: f64, draws: f64, transition: bool, missed
             continue;
         }
         reported = true;
+        graphics |= queue == crate::queues::GRAPHICS && phases.is_some();
         let scale = 1e3 / (hz as f64 * frames);
         let ms = |ticks: u64| ticks as f64 * scale;
         let mut work = WorkTicks::default();
@@ -147,6 +149,7 @@ pub(super) fn emit(window: u8, frames: f64, draws: f64, transition: bool, missed
     if !reported {
         tracing::warn!("{tag} GPU unavailable window={window} no completed title timestamps");
     }
+    graphics && !transition && frames > 0. && count == frames && missed == 0 && alloc_failed == 0
 }
 
 #[test]

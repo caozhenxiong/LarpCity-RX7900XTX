@@ -132,7 +132,7 @@ pub(crate) fn clock(frames: f64, ms: [f64; 6]) {
     }
 }
 
-pub(super) fn report(draws: f64, frames: f64, transition: bool) {
+pub(super) fn report(draws: f64, frames: f64, transition: bool) -> (u64, u64, [u16; 3]) {
     let report = SERIES.fetch_add(1, Relaxed) + 1;
     let sampling = u8::from(super::active());
     let (n, total) = std::mem::take(&mut *CLOCK.lock().unwrap_or_else(|e| e.into_inner()));
@@ -142,11 +142,14 @@ pub(super) fn report(draws: f64, frames: f64, transition: bool) {
     let [globals, folded] = GLOBALS.each_ref().map(|v| v.swap(0, Relaxed));
     let [early, requests, bytes, lead, busy] = EARLY.each_ref().map(|v| v.swap(0, Relaxed));
     let [tiles, scoped, covered] = SCOPES.each_ref().map(|v| v.swap(0, Relaxed));
+    let mut stream = 0;
+    let mut pairs = [0; 3];
     if super::stream_enabled() {
-        crate::cardzones::latency::report(report);
+        stream = crate::cardzones::latency::report(report);
         if tag == "Opt40" {
             if crate::opt55::enabled(48) {
                 crate::opt55::report(report);
+                pairs = crate::opt56::report(report);
             }
             crate::opt40::report(report);
             crate::opt47::report(report, frames, draws, sampling, transition, behind);
@@ -192,6 +195,7 @@ pub(super) fn report(draws: f64, frames: f64, transition: bool) {
              host_tile_same={tiles} host_tile_scoped={scoped} host_async_covered={covered}"
         );
     }
+    (report, stream, pairs)
 }
 
 #[cfg(test)]
