@@ -151,6 +151,13 @@ pub use host::{
 };
 pub use output_mode::{set_default_present_cap, set_output_sizes, set_present_size};
 pub use hostmem::title_wc_heap;
+
+/// Cached system-commit pressure for optional storage retention. Never
+/// poll the OS from an I/O worker or while holding the storage queue.
+#[inline]
+pub fn stream_pressure() -> bool {
+    hostmem::pressure()
+}
 pub use titleviews::title_memory_view;
 /// For the runtime's changes of mapping (`larp-hle` xmem): `f`, a call
 /// that maps (`unmap` false) or takes away (true) a view of title memory,

@@ -377,21 +377,86 @@ static START: OnceLock<Instant> = OnceLock::new();
 static WRITTEN: AtomicU64 = AtomicU64::new(0);
 static OVER: AtomicBool = AtomicBool::new(false);
 
-/// Once a second (the frame line's): writes the account's line every
-/// [`EVERY`], and at once when the card's use first passes its budget.
+const COMMIT_POLL_MS: u64 = 1_000;
+const COMMIT_LOW: u64 = 1 << 30;
+const COMMIT_RESUME: u64 = 2 << 30;
+static COMMIT_CHECKED: AtomicU64 = AtomicU64::new(0);
+static COMMIT_PRESSURE: AtomicBool = AtomicBool::new(false);
+
+/// A cheap hint for discretionary host allocations, independent of the
+/// card's video-memory budget and drawn PSOs' retention policy.
+pub(crate) fn pressure() -> bool {
+    COMMIT_PRESSURE.load(Ordering::Relaxed)
+}
+
+fn low_commit(previous: bool, headroom: u64) -> bool {
+    headroom < if previous { COMMIT_RESUME } else { COMMIT_LOW }
+}
+
+fn check_commit(now: Instant, ms: u64) {
+    if crate::host::on_wine() {
+        return;
+    }
+    let last = COMMIT_CHECKED.load(Ordering::Relaxed);
+    if ms.saturating_sub(last) < COMMIT_POLL_MS
+        || COMMIT_CHECKED.compare_exchange(last, ms, Ordering::Relaxed, Ordering::Relaxed).is_err()
+    {
+        return;
+    }
+    let Some((used, limit)) = crate::host::system_commit() else { return };
+    let headroom = limit.saturating_sub(used);
+    let previous = pressure();
+    let low = low_commit(previous, headroom);
+    if low != previous {
+        COMMIT_PRESSURE.store(low, Ordering::Relaxed);
+        tracing::info!(active = low, headroom_mib = headroom >> 20, "idle host buffer heap pressure policy");
+    }
+    if low {
+        let release = Instant::now();
+        if let Some((kind, bytes)) = crate::heaps::trim_host_spare(now) {
+            tracing::info!(
+                ?kind,
+                bytes,
+                headroom_mib = headroom >> 20,
+                release_us = release.elapsed().as_micros() as u64,
+                "released a cold empty host buffer heap under system commit pressure"
+            );
+        }
+    }
+}
+
+/// Once a second (the frame line's): checks system commit even without
+/// debug logging. Writes the account's line every [`EVERY`], and at once
+/// when the card's use first passes its budget.
 pub(crate) fn second() {
+    let now = Instant::now();
+    let start = *START.get_or_init(|| now);
+    let now_ms = now.saturating_duration_since(start).as_millis() as u64;
+    check_commit(now, now_ms);
     if !tracing::enabled!(tracing::Level::DEBUG) { return; }
-    let start = *START.get_or_init(Instant::now);
-    let now = start.elapsed().as_millis() as u64;
     let groups = crate::host::host_if_initialized().and_then(|h| h.video_memory_groups());
     let over = groups.is_some_and(|[own, _]| own[1] > own[0]);
     let was_over = OVER.swap(over, Ordering::Relaxed);
     let passed = over && !was_over;
-    if !passed && now < WRITTEN.load(Ordering::Relaxed) + EVERY.as_millis() as u64 {
+    if !passed && now_ms < WRITTEN.load(Ordering::Relaxed) + EVERY.as_millis() as u64 {
         return;
     }
-    WRITTEN.store(now, Ordering::Relaxed);
+    WRITTEN.store(now_ms, Ordering::Relaxed);
     line(groups, passed);
+}
+
+#[cfg(test)]
+mod pressure_tests {
+    use super::*;
+
+    #[test]
+    fn pressure_uses_separate_entry_and_resume_thresholds() {
+        assert!(!low_commit(false, COMMIT_LOW));
+        assert!(low_commit(false, COMMIT_LOW - 1));
+        assert!(low_commit(true, COMMIT_LOW));
+        assert!(low_commit(true, COMMIT_RESUME - 1));
+        assert!(!low_commit(true, COMMIT_RESUME));
+    }
 }
 
 /// The account's line. The kept mip textures' bytes in it are read under

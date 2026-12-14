@@ -36,8 +36,9 @@
 //! otherwise make and release a heap at the boundary, also while the card's
 //! use is past the layer's target, where it stays on a small card. So
 //! memory the reserved buffers give back is the card's again, but for one
-//! heap. A heap's number stays its own while it lives (pieces name it); a released
-//! one's number is taken by the next heap made. Releasing is safe once every
+//! heap. Under system commit pressure, the coldest empty host-memory spare
+//! can also go back ([`trim_host_spare`]). Pieces name their heap by number
+//! until it is released. The next heap made can reuse that number. Releasing is safe once every
 //! piece is free: a buffer's piece is given back when the host destroys the
 //! buffer, and a [`Tiles`] only once no tile is mapped to it and no
 //! submission may use it.
@@ -51,6 +52,7 @@ use std::collections::BTreeMap;
 use std::ffi::c_void;
 use std::sync::Mutex;
 use std::sync::atomic::{AtomicU32, AtomicU64, Ordering};
+use std::time::{Duration, Instant};
 
 use windows::Win32::Graphics::Direct3D12::*;
 use windows::Win32::Graphics::Dxgi::Common::DXGI_SAMPLE_DESC;
@@ -60,6 +62,7 @@ use windows::core::{GUID, HRESULT, IUnknown, Interface};
 /// committed, as before).
 const HEAP: u64 = 128 << 20;
 const MOST: u64 = 32 << 20;
+const SPARE_IDLE: Duration = Duration::from_secs(5);
 
 /// The piece a buffer of `size` bytes takes (whole 64 KiB steps); `None`
 /// where it is larger than [`MOST`] (the caller commits it).
@@ -71,7 +74,7 @@ fn piece_len(size: u64) -> Option<u64> {
 const STEP: u64 = 64 << 10;
 
 /// Where a buffer's memory is and how it is reached.
-#[derive(Clone, Copy, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
 #[repr(usize)]
 pub(crate) enum Kind {
     /// The card's memory; shaders may write it.
@@ -95,6 +98,7 @@ impl Kind {
 struct Heap {
     heap: ID3D12Heap,
     free: Free,
+    empty_since: Option<Instant>,
 }
 
 impl Heap {
@@ -162,6 +166,10 @@ impl Free {
     fn empty(&self, size: u64) -> bool {
         self.bytes == size
     }
+
+    fn cold_spare(&self, empty_since: Option<Instant>, now: Instant) -> Option<Instant> {
+        empty_since.filter(|&since| self.empty(HEAP) && now.saturating_duration_since(since) >= SPARE_IDLE)
+    }
 }
 
 #[derive(Default)]
@@ -221,6 +229,7 @@ fn take(device: &ID3D12Device, kind: Kind, len: u64) -> Option<(ID3D12Heap, usiz
             && let Some(h) = pool.heaps[i].as_mut()
         {
             h.free.take(at, n, len);
+            h.empty_since = None;
             return Some((h.heap.clone(), i, at));
         }
         if pool.refused {
@@ -266,6 +275,7 @@ fn take(device: &ID3D12Device, kind: Kind, len: u64) -> Option<(ID3D12Heap, usiz
     let made = Heap {
         heap: heap.clone(),
         free: Free::first_taken(HEAP, len),
+        empty_since: None,
     };
     let mut pools = pools();
     let pool = &mut pools[kind as usize];
@@ -297,8 +307,12 @@ fn put_back(kind: usize, heap: usize, at: u64, len: u64) {
         let pool = &mut pools[kind];
         let Some(Some(h)) = pool.heaps.get_mut(heap) else { return };
         h.free.give_back(at, len);
+        let empty = h.empty();
+        if empty && kind != Kind::Card as usize {
+            h.empty_since = Some(Instant::now());
+        }
         let other_empty = || pool.heaps.iter().enumerate().any(|(i, h)| i != heap && h.as_ref().is_some_and(Heap::empty));
-        if pool.heaps[heap].as_ref().is_some_and(Heap::empty) && other_empty() {
+        if empty && other_empty() {
             pool.heaps[heap].take()
         } else {
             None
@@ -307,10 +321,36 @@ fn put_back(kind: usize, heap: usize, at: u64, len: u64) {
     // Dropped outside the lock: the host's release of the heap.
     if let Some(h) = released {
         let place = if kind == Kind::Card as usize { crate::hostmem::Place::Card } else { crate::hostmem::Place::Pc };
-        crate::hostmem::heap_of_pieces_gone(place, HEAP);
-        COUNT[3].fetch_add(1, Ordering::Relaxed);
-        drop(h);
+        release_heap(h, place);
     }
+}
+
+fn release_heap(heap: Heap, place: crate::hostmem::Place) {
+    crate::hostmem::heap_of_pieces_gone(place, HEAP);
+    COUNT[3].fetch_add(1, Ordering::Relaxed);
+    drop(heap);
+}
+
+/// Give back at most one cold host-memory heap from the periodic pressure
+/// check. Pieces return only after their resource is destroyed or the last
+/// tile use has finished, so the same empty check used by `put_back` keeps
+/// all live and in-flight allocations out. A busy pool can wait a second.
+pub(crate) fn trim_host_spare(now: Instant) -> Option<(Kind, u64)> {
+    let (kind, heap) = {
+        let mut pools = POOLS.try_lock().ok()?;
+        let table = &*pools;
+        let (kind, index, _) = [Kind::Upload, Kind::ReadBack, Kind::Shared]
+            .into_iter()
+            .flat_map(|kind| table[kind as usize].heaps.iter().enumerate().map(move |(i, heap)| (kind, i, heap)))
+            .filter_map(|(kind, i, heap)| {
+                let heap = heap.as_ref()?;
+                Some((kind, i, heap.free.cold_spare(heap.empty_since, now)?))
+            })
+            .min_by_key(|(_, _, empty_since)| *empty_since)?;
+        (kind, pools[kind as usize].heaps[index].take()?)
+    };
+    release_heap(heap, kind.place());
+    Some((kind, HEAP))
 }
 
 /// The piece a placed buffer lies in, given back when the host destroys the
@@ -513,6 +553,19 @@ pub(crate) fn counts() -> [u64; 5] {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn pressure_trim_needs_a_cold_empty_spare() {
+        let now = Instant::now();
+        let mut free = Free::first_taken(HEAP, STEP);
+        assert!(free.cold_spare(Some(now), now + SPARE_IDLE).is_none());
+        free.give_back(0, STEP);
+        assert!(free.cold_spare(None, now + SPARE_IDLE).is_none());
+        assert!(free.cold_spare(Some(now), now + SPARE_IDLE - Duration::from_millis(1)).is_none());
+        assert_eq!(free.cold_spare(Some(now), now + SPARE_IDLE), Some(now));
+        free.take(0, HEAP, STEP);
+        assert!(free.cold_spare(Some(now), now + SPARE_IDLE).is_none());
+    }
 
     #[test]
     fn a_piece_is_whole_steps_up_to_the_largest() {
