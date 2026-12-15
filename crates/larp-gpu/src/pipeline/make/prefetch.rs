@@ -18,6 +18,8 @@ const LIVE_LIMIT: u64 = 24;
 #[derive(Default)]
 struct Plan {
     exact: HashSet<String>,
+    // Opt70 keeps the first valid occurrence in the learner's cost order.
+    order: Vec<String>,
     mesh: HashSet<String>,
     pixel: HashSet<String>,
 }
@@ -29,9 +31,13 @@ impl Plan {
         let mut plan = Self::default();
         for line in text.lines().take(128) {
             if extended && let Some(id) = line.strip_prefix("exact ") {
-                if id.len()==32 && id.bytes().all(|b| b.is_ascii_hexdigit()) {
-                    plan.exact.insert(id.to_ascii_lowercase());
-                    if plan.exact.len()==MAX_HOT {break;}
+                if id.len() == 32 && id.bytes().all(|b| b.is_ascii_hexdigit()) {
+                    if plan.exact.insert(id.to_ascii_lowercase()) {
+                        plan.order.push(id.to_ascii_lowercase());
+                    }
+                    if plan.exact.len() == MAX_HOT {
+                        break;
+                    }
                 }
                 continue;
             }
@@ -49,6 +55,7 @@ impl Plan {
             {
                 continue;
             }
+            plan.order.push(key.to_ascii_lowercase());
             plan.mesh.insert(mesh.to_ascii_lowercase());
             plan.pixel.insert(pixel.to_ascii_lowercase());
             if plan.exact.len() == MAX_HOT {
@@ -83,6 +90,16 @@ impl Plan {
 }
 
 static PLAN: OnceLock<Option<Plan>> = OnceLock::new();
+
+pub(super) fn ordered() -> &'static [String] {
+    PLAN.get()
+        .and_then(Option::as_ref)
+        .map_or(&[], |plan| plan.order.as_slice())
+}
+
+pub(super) fn rank(key: &str) -> Option<usize> {
+    ordered().iter().position(|candidate| candidate == key)
+}
 
 pub(super) fn load() {
     PLAN.get_or_init(|| {
@@ -234,10 +251,11 @@ pub(super) fn kept(p: &Pending) {
 
 pub(super) fn first_ask(p: &Pending, frame: u64) {
     let kind = p.prefetch.load(Relaxed);
+    let ready = matches!(p.made.get(), Some(Some(_)));
+    super::opt70::first(p, frame, kind, ready);
     if kind == 0 {
         return;
     }
-    let ready = matches!(p.made.get(), Some(Some(_)));
     (if ready { &READY } else { &PENDING }).fetch_add(1, Relaxed);
     tracing::info!("Opt19 first pso={} kind={kind} ready={ready}", p.key());
     // A worker can finish while the legacy record is written. Use the
@@ -283,6 +301,20 @@ mod tests {
         assert_eq!(plan.exact.len(),1);
         assert_eq!(plan.target(id,std::iter::empty()),HOT);
         assert!(plan.mesh.is_empty() && plan.pixel.is_empty());
+    }
+
+    #[test]
+    fn opt70_cost_order_uses_first_valid_occurrence_and_same_cap() {
+        let rows = (0..40).map(|i| format!("exact {i:032x}\n")).collect::<String>();
+        let plan = Plan::read(
+            &format!("exact nonsense\nexact {KEY}\n{KEY} {M} {P}\n{rows}"),
+            true,
+        );
+        assert_eq!(plan.order.len(), MAX_HOT);
+        assert_eq!(plan.order[0], KEY);
+        assert_eq!(plan.order[1], format!("{:032x}", 0));
+        assert_eq!(plan.order.last().unwrap(), &format!("{:032x}", MAX_HOT - 2));
+        assert!(plan.order.iter().all(|key| plan.exact.contains(key)));
     }
 
     #[test]

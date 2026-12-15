@@ -25,6 +25,14 @@ static ELIGIBLE: [AtomicU64; TARGETS] = [const { AtomicU64::new(0) }; TARGETS];
 static PENDING: [AtomicU64; TARGETS] = [const { AtomicU64::new(0) }; TARGETS];
 static ISSUED: [AtomicU64; TARGETS] = [const { AtomicU64::new(0) }; TARGETS];
 
+/// Probe controls live inside the Opt69 diagnostics profile. No additional
+/// samples or barriers are inserted into Play or existing captures.
+pub(crate) fn probe70() -> bool {
+    static REQUEST: OnceLock<bool> = OnceLock::new();
+    *REQUEST.get_or_init(|| std::env::var("LARP_OPT70_PROBE").as_deref() == Ok("1"))
+        && crate::opt56::gpu69()
+}
+
 fn label(target: usize) -> (&'static str, &'static str) {
     if target < WATCH.len() {
         ("Opt58", WATCH[target])
@@ -154,6 +162,10 @@ impl Slot {
         // the source alive, and this private readback has room for 4 records.
         unsafe { list.list.CopyBufferRegion(&self.back, OFFSET, source, offset, bytes) };
         barriers::wait(list, Wait::CopyAfter);
+        self.start(list)
+    }
+
+    fn start(&self, list: &HostList) -> Pair {
         // SAFETY: an open title list, two private timestamp slots.
         unsafe { list.list.EndQuery(&self.heap, D3D12_QUERY_TYPE_TIMESTAMP, 0) };
         Pair {
@@ -162,9 +174,10 @@ impl Slot {
         }
     }
 
-    fn read(&self, layout: Layout) -> Option<([[u32; 3]; 4], u64)> {
+    fn read(&self, layout: Layout, timing_only: bool) -> Option<([[u32; 3]; 4], u64)> {
         let mut xyz = [[0u32; 3]; 4];
-        let bytes = layout.calls() as usize * PART_BYTES as usize;
+        // A reused slot may still contain arguments from another list.
+        let bytes = if timing_only { 0 } else { layout.calls() as usize * PART_BYTES as usize };
         let range = D3D12_RANGE {
             Begin: 0,
             End: OFFSET as usize + bytes,
@@ -180,7 +193,9 @@ impl Slot {
                 return None;
             }
             let times = mapped.cast::<[u64; 2]>().read_unaligned();
-            std::ptr::copy_nonoverlapping(mapped.cast::<u8>().add(OFFSET as usize), xyz.as_mut_ptr().cast(), bytes);
+            if bytes != 0 {
+                std::ptr::copy_nonoverlapping(mapped.cast::<u8>().add(OFFSET as usize), xyz.as_mut_ptr().cast(), bytes);
+            }
             self.back.Unmap(0, Some(&empty));
             times
         };
@@ -244,6 +259,7 @@ struct Sample {
     id: u64,
     list: u64,
     target: usize,
+    timing_only: bool,
     ordinal: u64,
     phase: u32,
     layout: Layout,
@@ -305,6 +321,12 @@ fn selected(target: usize, index: u64) -> bool {
     index % EVERY == offset
 }
 
+// Alternate snapshot / timing / timing / snapshot on the pre-existing
+// sparse schedule of each water shader. Never redirect a lighting sample.
+fn timing70(target: usize, index: u64, enabled: bool) -> bool {
+    enabled && (WATCH.len()..TARGETS).contains(&target) && matches!((index / EVERY) % 4, 1 | 2)
+}
+
 pub(crate) fn begin(list: &HostList, hash: &str, source: &ID3D12Resource, at: u64, layout: Layout) -> Option<Pair> {
     let target = WATCH.iter().position(|&h| h == hash).or_else(|| {
         let i = WATER.iter().position(|&h| h == hash)?;
@@ -334,7 +356,11 @@ pub(crate) fn begin(list: &HostList, hash: &str, source: &ID3D12Resource, at: u6
         return None;
     };
     count.eligible += 1;
-    if !crate::opt56::capture() || !selected(target, ELIGIBLE[target].fetch_add(1, Relaxed)) {
+    if !crate::opt56::capture() {
+        return None;
+    }
+    let index = ELIGIBLE[target].fetch_add(1, Relaxed);
+    if !selected(target, index) {
         return None;
     }
     count.selected += 1;
@@ -361,13 +387,21 @@ pub(crate) fn begin(list: &HostList, hash: &str, source: &ID3D12Resource, at: u6
         id: NEXT.fetch_add(1, Relaxed),
         list: light.serial.load(Relaxed),
         target,
+        timing_only: timing70(target, index, probe70()),
         ordinal: count.recorded,
         phase: crate::cardzones::phase_id(),
         layout,
         recorded_frame: crate::frame::current(),
         recorded_report: WINDOW.load(Relaxed),
     };
-    let pair = slot.snapshot(list, source, at, bytes);
+    // Same timestamp pair, resolution, flight fence and private lease.
+    // The control never reads the indirect buffer, so it needs neither
+    // the optional argument copy nor its COPY-specific ordering.
+    let pair = if sample.timing_only {
+        slot.start(list)
+    } else {
+        slot.snapshot(list, source, at, bytes)
+    };
     rec.capture = Some((sample, slot));
     PENDING[target].fetch_add(1, Relaxed);
     Some(pair)
@@ -428,7 +462,7 @@ impl OnList {
                 ex.report = WINDOW.load(Relaxed);
             }
             ex.executions += 1;
-            if let Some((s, _)) = &rec.capture {
+            if let Some((s, _)) = &rec.capture && !s.timing_only {
                 ISSUED[s.target].fetch_add(1, Relaxed);
             }
         }
@@ -479,15 +513,20 @@ impl OnList {
             if let Err(status) = check {
                 r.status = status;
             } else if hz > 0
-                && let Some((args, ticks)) = slot.read(sample.layout)
-                && let Some((nonempty, groups)) = totals(&args, sample.layout)
+                && let Some((args, ticks)) = slot.read(sample.layout, sample.timing_only)
             {
-                r.args = args;
-                r.groups = groups;
-                r.nonempty = nonempty;
-                r.hz = hz;
-                r.ticks = ticks;
-                r.status = if groups == 0 { "zero" } else { "paired" };
+                if sample.timing_only {
+                    r.hz = hz;
+                    r.ticks = ticks;
+                    r.status = "timing";
+                } else if let Some((nonempty, groups)) = totals(&args, sample.layout) {
+                    r.args = args;
+                    r.groups = groups;
+                    r.nonempty = nonempty;
+                    r.hz = hz;
+                    r.ticks = ticks;
+                    r.status = if groups == 0 { "zero" } else { "paired" };
+                }
             }
             // Reading is finished. Flights reach relay_land after completion;
             // clear only runs after release or if no submission was made.
@@ -522,7 +561,7 @@ impl OnList {
                 match r.status {
                     "paired" => w.counts[r.sample.target].paired += 1,
                     "zero" => w.counts[r.sample.target].zero += 1,
-                    "replay" | "skipped" => {}
+                    "replay" | "skipped" | "timing" => {}
                     _ => w.counts[r.sample.target].invalid += 1,
                 }
                 // Water cannot displace Opt58 records or earn Opt60/66 credit.
@@ -567,17 +606,21 @@ impl Counts {
     }
 }
 
-// Never pool other ordinals, zero work or cross-window flights.
-fn same_window(w: &Window, report: u64, row: &Row) -> bool {
+fn same_flight(w: &Window, report: u64, row: &Row) -> bool {
     let sample = row.sample;
     let ex = row.execution;
     let layout = sample.layout;
     let target = sample.target;
-    row.status == "paired" && row.groups > 0 && row.ticks > 0 && row.hz > 0
+    row.ticks > 0 && row.hz > 0 && row.fence > 0
         && sample.recorded_report == report && ex.report == report
         && ex.executions == 1 && ex.queue == crate::queues::GRAPHICS
         && sample.ordinal == 1 && layout.stride == 12
         && layout.bytes(0).is_some() && w.counts[target].overflow == 0
+}
+
+// Never pool other ordinals, timing controls, zero work or cross-window flights.
+fn same_window(w: &Window, report: u64, row: &Row) -> bool {
+    !row.sample.timing_only && row.status == "paired" && row.groups > 0 && same_flight(w, report, row)
 }
 
 // Opt60 scheduling feedback uses only the original three Opt56 lighting
@@ -656,6 +699,56 @@ fn paired69(w: &Window, report: u64) -> [Paired64; WATER.len()] {
     bins
 }
 
+#[derive(Clone, Copy, Default)]
+struct Probe70 {
+    samples: u16,
+    rejected: u16,
+    gpu_us: f64,
+}
+
+// The control cannot tell whether there were zero groups. Keep valid
+// zero-work snapshots for this timing comparison only. Neither arm measures
+// the preceding copy duration directly: timestamps bracket ExecuteIndirect.
+fn water70(w: &Window, report: u64) -> [[Probe70; 2]; WATER.len()] {
+    let mut bins = [[Probe70::default(); 2]; WATER.len()];
+    for row in &w.water {
+        let s = row.sample;
+        if !(WATCH.len()..TARGETS).contains(&s.target) {
+            continue;
+        }
+        let bin = &mut bins[s.target - WATCH.len()][usize::from(s.timing_only)];
+        let valid = match (s.timing_only, row.status) {
+            (true, "timing") => true,
+            (false, "zero") => row.groups == 0 && row.nonempty == 0,
+            (false, "paired") => row.groups > 0 && row.nonempty == 1,
+            _ => false,
+        };
+        if !valid || s.phase != 11 || s.layout.split || !same_flight(w, report, row) {
+            bin.rejected += 1;
+            continue;
+        }
+        bin.samples += 1;
+        bin.gpu_us += row.ticks as f64 * 1e6 / row.hz as f64;
+    }
+    bins
+}
+
+fn emit70(w: &Window, report: u64) {
+    let queue = crate::queues::GRAPHICS;
+    for (shader, bins) in WATER.into_iter().zip(water70(w, report)) {
+        if bins.iter().all(|b| b.samples == 0 && b.rejected == 0) {
+            continue;
+        }
+        for (mode, bin) in ["snapshot", "timing"].into_iter().zip(bins) {
+            let mean = if bin.samples == 0 { f64::NAN } else { bin.gpu_us / f64::from(bin.samples) };
+            tracing::info!(
+                "Opt70 water report={report} queue={queue} phase=11 shader={shader} mode={mode} samples={} gpu_us={:.8} mean_us={mean:.8} rejected={}",
+                bin.samples, bin.gpu_us, bin.rejected
+            );
+        }
+    }
+}
+
 pub(crate) fn report(report: u64) -> [u16; 3] {
     WINDOW.store(report + 1, Relaxed);
     let w = std::mem::take(&mut *window().lock().unwrap_or_else(|e| e.into_inner()));
@@ -664,6 +757,9 @@ pub(crate) fn report(report: u64) -> [u16; 3] {
         emit64(&w, report);
     }
     if crate::opt56::gpu69() {
+        if probe70() {
+            emit70(&w, report);
+        }
         let queue = crate::queues::GRAPHICS;
         for (shader, bin) in WATER.into_iter().zip(paired69(&w, report)) {
             if bin.samples > 0 {
@@ -703,10 +799,16 @@ pub(crate) fn report(report: u64) -> [u16; 3] {
     for r in w.rows.into_iter().chain(w.water) {
         let s = r.sample;
         let (tag, shader) = label(s.target);
+        let tag = if s.timing_only { "Opt70" } else { tag };
         let ex = r.execution;
         let l = s.layout;
         let mut data = String::new();
-        if r.hz != 0 {
+        if s.timing_only && r.hz != 0 {
+            data = format!(
+                " ticks={} hz={} gpu_us={:.6}",
+                r.ticks, r.hz, r.ticks as f64 * 1e6 / r.hz as f64
+            );
+        } else if r.hz != 0 {
             use std::fmt::Write;
             for (part, [x, y, z]) in r.args.iter().take(l.calls() as usize).enumerate() {
                 let base = part as u32 * PART;
@@ -767,7 +869,7 @@ mod tests {
         let mut w = Window::default();
         let hit = Row {
             sample: Sample {
-                id: 1, list: 1, target: 0, ordinal: 1, phase: 1,
+                id: 1, list: 1, target: 0, ordinal: 1, phase: 1, timing_only: false,
                 layout: packed(false), recorded_frame: 9, recorded_report: 3,
             },
             generation: 10,
@@ -947,23 +1049,89 @@ mod tests {
     }
 
     #[test]
+    fn opt70_staggers_water_without_rescheduling_lighting() {
+        for target in 0..TARGETS {
+            let mut arms = Vec::new();
+            for index in (0..4 * EVERY).filter(|&i| selected(target, i)) {
+                assert!(!timing70(target, index, false));
+                arms.push(timing70(target, index, true));
+            }
+            if target < WATCH.len() {
+                assert_eq!(arms, [false; 4]);
+            } else {
+                assert_eq!(arms, [false, true, true, false]);
+            }
+        }
+    }
+
+    #[test]
+    fn opt70_water_timing_has_no_pair_credit_or_cross_window_data() {
+        let hit = Row {
+            sample: Sample { target: WATCH.len(), ordinal: 1, phase: 11, layout: packed(false),
+                recorded_report: 42, ..Default::default() },
+            generation: 6, execution: Execution { report: 42, executions: 1, ..Default::default() },
+            fence: 1, status: "paired", args: [[1; 3]; 4], nonempty: 1, groups: 1, ticks: 4, hz: 1_000_000,
+        };
+        let zero = Row { status: "zero", args: [[0; 3]; 4], nonempty: 0, groups: 0, ticks: 2, ..hit };
+        let timing = Row {
+            sample: Sample { timing_only: true, ..zero.sample },
+            status: "timing", ticks: 9, ..zero
+        };
+        let mut w = Window::default();
+        w.water.extend([
+            hit, zero, timing,
+            Row { execution: Execution { executions: 2, ..timing.execution }, ..timing },
+            Row { execution: Execution { queue: 1, ..timing.execution }, ..timing },
+            Row { sample: Sample { ordinal: 2, ..timing.sample }, ..timing },
+            Row { sample: Sample { recorded_report: 41, ..timing.sample }, ..timing },
+            Row { execution: Execution { report: 43, ..timing.execution }, ..timing },
+            Row { fence: 0, ..timing },
+            Row { ticks: 0, ..timing },
+            Row { status: "identity", ..timing },
+            // A timing row can never become a pair even with stale metadata.
+            Row { sample: timing.sample, ..hit },
+        ]);
+        let [snapshot, control] = water70(&w, 42)[0];
+        assert_eq!((snapshot.samples, snapshot.gpu_us, snapshot.rejected), (2, 6., 0));
+        assert_eq!((control.samples, control.gpu_us, control.rejected), (1, 9., 9));
+        assert_eq!(paired69(&w, 42).map(|p| p.samples), [1, 0]);
+        assert_eq!(matched(&w, 42), [0; 3]);
+        w.counts[WATCH.len()].overflow = 1;
+        assert_eq!(water70(&w, 42)[0].map(|p| p.samples), [0, 0]);
+    }
+
+    #[test]
     #[ignore = "run alone with RX 7900 XTX, diagnostic capture profile and LARP_OPT69_GPU=1"]
     fn opt69_gpu_water_snapshot_survives_overwrite() {
+        water_device_test(1);
+    }
+
+    #[test]
+    #[ignore = "run alone with RX 7900 XTX, capture, LARP_OPT69_GPU=1 and LARP_OPT70_PROBE=1"]
+    fn opt70_gpu_water_probes_survive_reuse() {
+        water_device_test(4);
+    }
+
+    fn water_device_test(steps: usize) {
         use crate::queues::GRAPHICS;
         use std::time::{Duration, Instant};
         let host = crate::host::host().expect("D3D12 device");
         assert!(crate::opt56::gpu69() && crate::opt56::capture());
+        assert_eq!(probe70(), steps == 4);
         let (_, hz) = host.queue_clock(GRAPHICS).unwrap();
         // SAFETY: private test fence, signalled only on the graphics queue.
         let fence: ID3D12Fence = unsafe { host.device.CreateFence(0, D3D12_FENCE_FLAG_NONE).unwrap() };
         let (src, ptr) = host.upload_buffer(crate::hostmem::Pool::Upload, PART_BYTES).unwrap();
         // SAFETY: exactly one initialized upload record.
         unsafe { ptr.cast::<[u32; 3]>().write_unaligned([115_200, 1, 1]) };
-        for (i, hash) in WATER.into_iter().enumerate() {
+        for i in 0..steps * WATER.len() {
             let mut list = host.new_list().unwrap();
             list.mark_title();
-            let target = WATCH.len() + i;
-            let index = (0..EVERY).find(|&n| selected(target, n)).unwrap();
+            let step = i / WATER.len();
+            let shader = i % WATER.len();
+            let hash = WATER[shader];
+            let target = WATCH.len() + shader;
+            let index = (0..EVERY).find(|&n| selected(target, n)).unwrap() + step as u64 * EVERY;
             ELIGIBLE[target].store(index, Relaxed);
             // Use the first GPU-produced tuple as an ordinary unsplit
             // argument, then overwrite it. No title shader or game launch.
@@ -991,9 +1159,17 @@ mod tests {
             };
             list.light58.landed(list.id(), GRAPHICS, value, value, || (done, hz));
             let row = window().lock().unwrap().water[i];
-            assert_eq!((row.sample.target, row.sample.phase, row.status), (target, 11, "paired"));
-            assert_eq!(row.args, [[65_535, 1, 1], [0; 3], [0; 3], [0; 3]]);
-            assert_eq!(row.groups, 65_535);
+            assert_eq!((row.sample.target, row.sample.phase, row.hz), (target, 11, hz));
+            if matches!(step, 1 | 2) {
+                assert!(row.sample.timing_only);
+                assert_eq!((row.status, row.nonempty, row.groups), ("timing", 0, 0));
+                assert_eq!(row.args, [[0; 3]; 4]);
+            } else {
+                assert!(!row.sample.timing_only);
+                assert_eq!(row.status, "paired");
+                assert_eq!(row.args, [[65_535, 1, 1], [0; 3], [0; 3], [0; 3]]);
+                assert_eq!(row.groups, 65_535);
+            }
             assert_eq!(PENDING[target].load(Relaxed), 0);
             list.release();
         }
@@ -1019,7 +1195,7 @@ mod tests {
         barriers::wait(&list, Wait::CopyAfter);
         list.close();
         host.execute(&[&list]);
-        let (args, _) = slot.read(packed(true)).expect("finished readback");
+        let (args, _) = slot.read(packed(true), false).expect("finished readback");
         assert_eq!(args.map(|xyz| xyz[0]), [65_535, 49_665, 0, 0]);
         assert_eq!(totals(&args, packed(true)), Some((2, 115_200)));
         list.release();

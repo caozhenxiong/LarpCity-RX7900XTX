@@ -48,6 +48,8 @@ counters! {
     publish_registry_locks, publish_registry_samples, publish_registry_wait_us,
     queue_locks, queue_samples, queue_wait_us, held_locks, held_samples, held_wait_us,
     linger_locks, linger_samples, linger_wait_us, slot_locks, slot_samples, slot_wait_us,
+    tx70_calls, tx70_mip_borrowed, tx70_alloc_hits, tx70_alloc_queries,
+    tx70_entry_hits, tx70_slot_reused, tx70_desc_saved,
 }
 
 #[derive(Default, Clone, Copy)]

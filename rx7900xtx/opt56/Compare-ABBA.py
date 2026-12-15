@@ -20,6 +20,11 @@ ANSI = re.compile(r"\x1b\[[\d;]*m")
 HOST = re.compile(r"^(\S+Z)\s+.*larp_gpu::host: ([\d.]+) fps, .*?, (\d+) draws/frame;")
 NAMES = ("A1", "B1", "B2", "A2")
 SHARED = ("build", "settings", "opt47", "opt55", "cache_mib", "frame_rate", "stream_budget", "workers")
+FROZEN = ("67", "69", "70")
+PREPARE = ("60", *FROZEN)
+SWITCHES67 = ("drain61", "gaps62", "prepare63", "phases64", "pso65", "late66", "recheck67")
+LEGS70 = ("opt70_a", "opt70_b")
+COMMIT_FAILURE = re.compile(r"\b(?:(?:os error|winerror)\s+1455|0x800705af)\b", re.I)
 
 
 def require(ok, msg):
@@ -69,10 +74,25 @@ def checked_trial(stem, meta, log, expected):
 
     launch = re.findall(r"(?m)^launch\s+(.+)$", log)
     require(len(launch) == 1, "missing launch evidence")
-    actual = dict(re.findall(r"\b(LARP_[A-Z0-9_]+)=(\S+)", launch[0]))
+    flags = re.findall(r"\b(LARP_[A-Z0-9_]+)=(\S+)", launch[0])
+    actual = dict(flags)
+    require(len(flags) == len(actual), "duplicate runtime switch")
     require(actual.get("LARP_OPT67_SIZES") == actual.get("LARP_OPT67_FROZEN") == "1",
             "trial runtime mismatch")
-    for key in ("drain61", "gaps62", "prepare63", "phases64", "pso65", "late66", "recheck67"):
+    if expected in LEGS70:
+        active = "1" if expected == "opt70_b" else "0"
+        require(meta.get("baseline70") == str(int(expected == "opt70_a"))
+                and meta.get("amd70") == "off" and meta.get("pso65") == "1"
+                and actual.get("LARP_OPT69_GPU") == "0", "wrong Opt70 frozen Play leg")
+        for key, value in (("pso70", active), ("texture70", active), ("probe70", "0")):
+            require(meta.get(key) == actual.get(f"LARP_OPT70_{key[:-2].upper()}") == value,
+                    f"wrong Opt70 leg or runtime mismatch for {key}")
+        require(not re.search(r"\bOpt70 (?:clocks|water|dispatch)\b", log), "unexpected Opt70 probe")
+        # Check the inherited launch switches too, including older switches
+        # with no individual field in run.txt. Only this pair may change.
+        meta["_inherited"] = tuple(sorted((k, v) for k, v in flags
+                                         if k not in {"LARP_OPT70_PSO", "LARP_OPT70_TEXTURE"}))
+    for key in SWITCHES67:
         flag = meta.get(key)
         require(flag in {"0", "1"} and actual.get(f"LARP_OPT{key[-2:]}_{key[:-2].upper()}") == flag,
                 f"trial runtime mismatch for {key}")
@@ -98,6 +118,7 @@ def checked_trial(stem, meta, log, expected):
     warm_bytes = Path(str(stem) + ".warm67.log").read_bytes()
     require(hashlib.sha256(warm_bytes).hexdigest() == meta["warm_sha256"], "warm evidence changed")
     warm = ANSI.sub("", warm_bytes.decode("utf-8-sig", "replace"))
+    require(not COMMIT_FAILURE.search(warm), "Windows commit failure (OS error 1455) during warmup")
     require(not re.search(r"\sERROR\s|panicked at|0x8007000e|device removed", warm, re.I), "warmup error")
     stores = re.findall(r"Offline pipeline store: [^\r\n]*[\\/](blobs-windows-v1-[a-f0-9]{64}-[a-f0-9]{16}-plain)\s*$",
                         warm, re.M)
@@ -117,6 +138,7 @@ def checked_trial(stem, meta, log, expected):
         ident = only(log, "Opt65 identity")
         require(ident["state"] == "match" and ident["id"] == only(warm, "Opt65 identity")["id"],
                 "profile warm identity mismatch")
+        meta["_identity"] = ident["id"]
     else:
         require(not records(log, "Opt65 identity"), "Opt65 unexpectedly active")
     meta["_cache"] = (stores[0], proof["finished"], proof["omitted"])
@@ -146,19 +168,20 @@ def read(stem, expected):
         name, sep, val = line.partition("=")
         require(sep and name not in meta and val.strip(), "invalid or duplicate run field")
         meta[name] = val.strip().lower()
-    # Opt60/67 vary only mip preparation. All other switches, shader
-    # settings and the exact warmup plan must be identical across the pair.
-    if meta.get("edition") == "69":
+    edition = meta.get("edition")
+    require(edition is None or edition in PREPARE, "unknown edition")
+    require((edition == "70") == (expected in LEGS70), "Opt70 requires --trial opt70 and edition=70")
+    if edition in {"69", "70"}:
         require(meta.get("band68") == "off" and meta.get("gpu69") == "0" and not meta.get("experiment68")
                 and meta.get("fsr68") == "4.1.2" and meta.get("baseline69") == "0", "wrong Opt69 trial")
     leg = expected
-    prepared = expected in {"prepare", "bundle_a", "bundle_b"}
+    prepared = expected in {"prepare", "bundle_a", "bundle_b"} or expected in LEGS70
     if expected in {"bundle_a", "bundle_b"}:
         require(meta.get("edition") in {"67","69"}, "bundle requires Opt67")
     if prepared:
-        require(meta.get("edition") in {"60","67","69"}, "preparation requires Opt60/67")
+        require(edition in PREPARE, "preparation requires Opt60 or newer")
         expected = "base"
-    if meta.get("edition") in {"60","67","69"}:
+    if edition in PREPARE:
         require(expected == "base" and meta.get("mip59") == str(int(prepared))
                 and meta.get("sample60") == "0" and meta.get("mirror59") in {"0", "1"}
                 and meta.get("learnpso") in {"0", "1"}
@@ -173,7 +196,11 @@ def read(stem, expected):
         require(re.fullmatch(f"[0-9a-f]{{{n}}}", meta[k]), f"invalid {k}")
 
     log = ANSI.sub("", text("log"))
-    if meta.get("edition") == "69":
+    require(not COMMIT_FAILURE.search(log), "Windows commit failure (OS error 1455)")
+    if edition != "70":
+        require(not ({"pso70", "texture70", "probe70", "amd70", "baseline70"} & meta.keys())
+                and "LARP_OPT70_" not in log, "unexpected Opt70 controls in older trial")
+    if edition in {"69", "70"}:
         require("LARP_OPT69_GPU=0" in log and "Opt69 " not in log and "LARP_OPT69_GPU=1" not in log,
                 "unexpected Opt69 capture")
     require("title: ending (suspended)" in log and not re.search(
@@ -189,11 +216,11 @@ def read(stem, expected):
         policy = dict(re.findall(r"(\w+)=(\S+)", hits[0].lower()))
         require(all(policy.get(k) == v for k, v in fields.items()), f"inactive or different {label} policy")
 
-    if meta.get("edition") in {"60","67","69"}:
+    if edition in PREPARE:
         for name, key in (("prepare", "mip59"), ("mirror", "mirror59")):
             states = re.findall(rf"\bOpt59 {name} report=\d+ enabled=([01])\b", log)
             require(states and all(v == meta[key] for v in states), "Opt59 runtime mismatch")
-    sizes = checked_trial(stem, meta, log, leg) if meta.get("edition") in {"67","69"} else None
+    sizes = checked_trial(stem, meta, log, leg) if edition in FROZEN else None
     win = unique(rows("windows"), "endUTC")
     queues = unique((q for q in rows("queues") if q["queue"] == "0"), "report")
     stream = unique(rows("stream"), "report")
@@ -299,18 +326,23 @@ def stats(rows):
 
 
 def compare(stems, span=None, trial="mip"):
-    opt60 = bool({"edition=60","edition=67","edition=69"}.intersection(Path(str(stems[0]) + ".run.txt").read_text(encoding="utf-8-sig").splitlines()))
-    require(trial in {"bundle", "mip"}, "invalid trial")
-    a, b = ("bundle_a", "bundle_b") if trial == "bundle" else ("base", "prepare" if opt60 else "retain")
-    runs = [read(s, mode) for s, mode in zip(stems, (a, b, b, a), strict=True)]
-    require(all(("edition" in m) == opt60 for m, *_ in runs), "mixed editions")
-    if opt60:
+    require(trial in {"bundle", "mip", "opt70"}, "invalid trial")
+    a, b = {"bundle": ("bundle_a", "bundle_b"), "mip": ("base", "prepare"), "opt70": LEGS70}[trial]
+    require(len(stems) == 4, "expected four runs")
+    first = read(stems[0], a)
+    edition = first[0].get("edition")
+    if edition is None:
+        b = "retain"
+    runs = [first] + [read(s, mode) for s, mode in zip(stems[1:], (b, b, a), strict=True)]
+    require(all(m.get("edition") == edition for m, *_ in runs), "mixed editions")
+    if edition in PREPARE:
         keys = ("edition", "learnpso", "mirror59", "hints_sha256")
-        if any(r[0]["edition"] in {"67","69"} for r in runs):
-            require(all(r[0]["edition"] in {"67","69"} for r in runs), "mixed editions")
+        if edition in FROZEN:
             keys += ("freeze_id", "history_sha256", "controls_sha256", "data_sha256", "hot_keys", "_cache")
-            if trial == "mip":
-                keys += ("drain61", "gaps62", "prepare63", "phases64", "pso65", "late66", "recheck67")
+            if trial != "bundle":
+                keys += SWITCHES67
+            if trial == "opt70":
+                keys += ("_inherited", "_identity")
         require(len({tuple(r[0][k] for k in keys) for r in runs}) == 1, "different switches or warmup lists")
     require(len({m["run"] for m, *_ in runs}) == len({r[3] for r in runs}) == 4, "duplicate run or samples")
     require(len({tuple(r[0][k] for k in SHARED) for r in runs}) == 1, "different builds/settings")
@@ -340,8 +372,9 @@ def main():
     ap = argparse.ArgumentParser(description=__doc__)
     ap.add_argument("stems", nargs=4, metavar="STEM")
     ap.add_argument("--range", nargs=2, type=float, metavar=("START", "END"))
-    ap.add_argument("--trial", choices=("mip", "bundle"), default="mip",
-                    help="Opt67 frozen Play: A uses -NoPrepare (mip) or -Opt60Baseline (bundle)")
+    ap.add_argument("--trial", choices=("mip", "bundle", "opt70"), default="mip",
+                    help="Frozen Play: A uses -NoPrepare (mip), -Opt60Baseline (bundle), or "
+                         "-Opt69Baseline (opt70). Opt70 requires -FrozenTrial on all four legs.")
     ap.add_argument("--out", type=Path, help="new CSV file (default stdout)")
     args = ap.parse_args()
     try:

@@ -39,6 +39,7 @@ use std::time::{Duration, Instant};
 
 pub(crate) mod prefetch;
 pub(super) mod opt65;
+pub(super) mod opt70;
 
 use super::Shader;
 use super::host::{GraphicsState, HostPipeline};
@@ -176,6 +177,7 @@ impl Pending {
             return;
         }
         let opt65_began = opt65::begin(self);
+        let opt70_make = opt70::Make::begin(self);
         let host = || match &self.base {
             None => HostPipeline::new(&self.shaders, self.graphics.as_deref(), false),
             Some(base) => {
@@ -275,6 +277,9 @@ impl Pending {
             super::manifest::SKIPPED.fetch_add(1, Ordering::Relaxed);
         }
         let Some(made) = warmed else {
+            if let Some(trace) = opt70_make {
+                trace.finish(self, false, hinted);
+            }
             let (lock, done) = &DONE;
             let _held = lock.lock().unwrap_or_else(|e| e.into_inner());
             done.notify_all();
@@ -305,6 +310,9 @@ impl Pending {
             let _held = lock.lock().unwrap_or_else(|e| e.into_inner());
             done.notify_all();
         }
+        if let Some(trace) = opt70_make {
+            trace.finish(self, published && matches!(self.made.get(), Some(Some(_))), hinted);
+        }
         if published && let Some(began) = opt65_began {
             opt65::published(self, began.elapsed());
         }
@@ -332,6 +340,7 @@ impl Pending {
         }
         self.warmed.store(true, Ordering::Relaxed);
         self.queue_state.store(NOT_QUEUED, Ordering::Relaxed);
+        opt70::defer(self);
         true
     }
 
@@ -1239,6 +1248,7 @@ fn wait_for(p: &Arc<Pending>, frame: u64) {
             }
         }
     }
+    let begin70 = opt70::wait_begin(p);
     let started = Instant::now();
     let here = claim(p);
     if here {
@@ -1269,6 +1279,9 @@ fn wait_for(p: &Arc<Pending>, frame: u64) {
         }
     }
     let waited = started.elapsed();
+    if let Some(begin) = begin70 {
+        opt70::wait(p, frame, begin, here);
+    }
     opt65::wait(p, frame, waited);
     BLOCKED_US.fetch_add(waited.as_micros() as u64, Ordering::Relaxed);
     if long_in_play(waited, holding_input()) {
@@ -1496,7 +1509,7 @@ fn bump(p: &Arc<Pending>) {
 fn claim(p: &Pending) -> bool {
     let _queue = QUEUE.lock().unwrap_or_else(|e| e.into_inner());
     let state = p.queue_state.load(Ordering::Relaxed);
-    if state != QUEUED && state != REQUESTED {
+    if !matches!(state, QUEUED | EXACT | REQUESTED) {
         return false;
     }
     p.queue_state.store(MAKING, Ordering::Relaxed);
@@ -1662,12 +1675,21 @@ fn queue(p: &Arc<Pending>) {
     let hint = p.prefetch.load(Ordering::Relaxed);
     let live = hint != 0 && !DRAWN_COMMIT_LOW.load(Ordering::Relaxed);
     if queue_skips_warmed(p.warmed.load(Ordering::Relaxed), p.world.load(Ordering::Relaxed) || live) {
+        if hint == prefetch::HOT {
+            opt70::defer(p);
+        }
         return;
     }
     if super::skipped_shader(&p.shaders).is_none() && !p.shaders.is_empty() {
-        // Only prioritize trace-confirmed stalls during the menu hold.
-        // REQUESTED is a queue priority. The first real draw still sets asked.
-        let priority = if hint == prefetch::HOT && holding_input() { REQUESTED } else { QUEUED };
+        // A real bind always outranks an Opt70 hint, even during the menu
+        // hold. Outside it, a late exact description still beats catalog work.
+        let priority = if hint == prefetch::HOT && opt70::enabled() {
+            if live { EXACT } else { QUEUED }
+        } else if hint == prefetch::HOT && holding_input() {
+            REQUESTED
+        } else {
+            QUEUED
+        };
         start(p, priority);
     }
 }
@@ -1894,6 +1916,12 @@ pub fn warm_catalog() -> Result<(), String> {
 /// pipeline that can take the mask.
 fn listed() {
     HOLD.store(true, Ordering::Relaxed);
+    // Publish the bounded hint file before the title can hand its first
+    // pipeline to a worker. The full manifest and catalog still load off-thread.
+    if opt70::enabled() {
+        prefetch::load();
+        opt70::plan();
+    }
     let spawned = std::thread::Builder::new().name("larp-pipelines-listed".into()).spawn(|| {
         let began = Instant::now();
         // Before any listed pipeline is queued: those it names are then
@@ -2080,6 +2108,7 @@ fn progress() {
         let mut empty_since: Option<Instant> = None;
         let mut shown: Option<(u64, u64, bool)> = None;
         let mut last_commit_sample = Instant::now();
+        let mut retried70 = 0u32;
         let mut commit_warning_active = false;
         loop {
             std::thread::sleep(Duration::from_millis(250));
@@ -2106,6 +2135,7 @@ fn progress() {
                     }
                 }
             }
+            opt70::retry(&mut retried70);
             let waiting = WAITING.load(Ordering::Relaxed);
             let made = FINISHED.load(Ordering::Relaxed).saturating_sub(batch_from);
             let of = made + waiting;
@@ -2280,9 +2310,11 @@ fn wait_budgeted(p: &Pending, frame: u64, budget: Duration) {
 const NOT_QUEUED: u8 = 0;
 /// Listed, or created by the title, and asked for by nothing yet.
 const QUEUED: u8 = 1;
+/// A cost-ranked exact PSO, still subject to the normal commit guard.
+const EXACT: u8 = 2;
 /// A draw or dispatch asks for it now ([`ready`]): ahead of the queued.
-const REQUESTED: u8 = 2;
-const MAKING: u8 = 3;
+const REQUESTED: u8 = 3;
+const MAKING: u8 = 4;
 
 /// How far into the graphics lane [`Queue::pop`] looks for a pipeline
 /// whose new shaders no other worker is compiling: a material's variants
@@ -2298,6 +2330,7 @@ struct Queue {
     compute_queued: VecDeque<Arc<Pending>>,
     queued: VecDeque<Arc<Pending>>,
     requested: VecDeque<Arc<Pending>>,
+    exact: VecDeque<(usize, Arc<Pending>)>,
     /// Every shader a popped pipeline had ([`Pending::stage_keys`]): the
     /// first pipeline with one has the driver compile it.
     started: BTreeSet<usize>,
@@ -2312,6 +2345,7 @@ impl Queue {
             compute_queued: VecDeque::new(),
             queued: VecDeque::new(),
             requested: VecDeque::new(),
+            exact: VecDeque::new(),
             started: BTreeSet::new(),
             compiling: Vec::new(),
         }
@@ -2332,12 +2366,20 @@ impl Queue {
         p.queue_state.store(priority, Ordering::Relaxed);
         if priority == REQUESTED {
             self.requested.push_back(p.clone());
+        } else if priority == EXACT {
+            let rank = prefetch::rank(p.key()).unwrap_or(usize::MAX);
+            self.insert_exact(p, rank);
         } else if p.computes() {
             self.compute_queued.push_back(p.clone());
         } else {
             self.queued.push_back(p.clone());
         }
         Some(prev == NOT_QUEUED)
+    }
+
+    fn insert_exact(&mut self, p: &Arc<Pending>, rank: usize) {
+        let at = self.exact.partition_point(|(r, _)| *r <= rank);
+        self.exact.insert(at, (rank, p.clone()));
     }
 
     /// The next pipeline for worker `worker` to make, marked as being made
@@ -2349,6 +2391,11 @@ impl Queue {
             .find(|p| p.queue_state.load(Ordering::Relaxed) == REQUESTED);
         // A queued entry can have been asked for since, and claimed.
         let p = requested
+            .or_else(|| {
+                std::iter::from_fn(|| self.exact.pop_front())
+                    .map(|(_, p)| p)
+                    .find(|p| p.queue_state.load(Ordering::Relaxed) == EXACT)
+            })
             .or_else(|| {
                 std::iter::from_fn(|| self.compute_queued.pop_front())
                     .find(|p| p.queue_state.load(Ordering::Relaxed) == QUEUED)
@@ -2421,7 +2468,14 @@ fn start(p: &Arc<Pending>, priority: u8) {
             PEAK.fetch_max(waiting, Ordering::Relaxed);
             HOLD_PEAK.fetch_max(waiting, Ordering::Relaxed);
         }
+        // Stamp accepted exact jobs before a worker can take them. Do not
+        // emit tracing output under QUEUE or on the actual request path.
+        let scheduled = (priority == EXACT).then(crate::host::now_us);
         AVAILABLE.notify_one();
+        drop(queue);
+        if let Some(at) = scheduled {
+            opt70::scheduled(p, new, at);
+        }
     }
 }
 
@@ -3860,6 +3914,26 @@ mod tests {
         assert_eq!(queue.push(&v2, REQUESTED), Some(false));
         assert_eq!(drained(&mut queue), ["v2", "c1", "c2", "v1"]);
         assert_eq!(v1.queue_state.load(Ordering::Relaxed), MAKING);
+    }
+
+    #[test]
+    fn opt70_exact_priority_never_impersonates_or_duplicates_a_draw() {
+        let mut q = Queue::new();
+        let [a, b, c] = ["a", "b", "c"].map(|n| pending("mesh", n));
+        let compute = pending("compute", "d");
+        assert_eq!(q.push(&compute, QUEUED), Some(true));
+        assert_eq!(q.push(&a, QUEUED), Some(true));
+        assert_eq!(q.push(&a, EXACT), Some(false));
+        assert_eq!(q.push(&b, EXACT), Some(true));
+        assert_eq!(q.push(&b, EXACT), None);
+        assert_eq!(b.asked.load(Ordering::Relaxed), u64::MAX);
+        assert_eq!(q.push(&b, REQUESTED), Some(false));
+        c.queue_state.store(EXACT, Ordering::Relaxed);
+        q.insert_exact(&c, 0);
+        assert_eq!(drained(&mut q), ["b", "c", "a", "d"]);
+        assert_eq!(q.push(&b, REQUESTED), None);
+        assert!(a.made.get().is_none());
+        assert_eq!(a.asked.load(Ordering::Relaxed), u64::MAX);
     }
 
     fn shader(stage: &'static str, name: &str) -> Arc<Shader> {

@@ -8911,6 +8911,7 @@ impl Host {
         use crate::opt56::texture56::{self as tx, Phase};
         let _retention56 = crate::opt56::retention_scope();
         let _sample = tx::Scope::begin(number, queue);
+        let _texture70 = crate::texevents::opt70::Scope::begin();
         let _zone = larp_tracy::zone!("texture_send");
         // The mip handles' first: a handle's slots are made again after its
         // texture's copies, under the same holds.
@@ -9086,6 +9087,7 @@ impl Host {
         use crate::mips::Op;
         use crate::opt56::texture56::{self as tx, Site};
         use crate::texevents::Hosted;
+        use std::borrow::Cow;
         // The kept textures' look at the card's memory, once a submission.
         tx::site(Site::Trim);
         let trim = tx::clock();
@@ -9101,26 +9103,42 @@ impl Host {
         tx::record(|m| m.mip_nonempty += 1);
         let record = tx::clock();
         let _zone = larp_tracy::zone!("mips: the handles' copies");
-        struct Seen {
-            hosted: std::sync::Arc<Hosted>,
-            texture: ID3D12Resource,
+        struct Seen<'a> {
+            hosted: Cow<'a, std::sync::Arc<Hosted>>,
+            texture: Cow<'a, ID3D12Resource>,
             state: D3D12_RESOURCE_STATES,
         }
+        // Opt70: ops already pins each Hosted and its immutable OnceLock
+        // resource until after submission, publication and retirement. The
+        // temporary Seen table can borrow both without AddRef/Release.
+        // Published references, upload leases and retirement still own theirs.
+        let borrow = crate::texevents::opt70::active();
         // (A texture the host had no memory for has no copy and no state.)
-        let mut index = crate::mips::BurstIndex::new(ops.len(), crate::opt47::enabled(42));
-        let mut find = |seen: &mut Vec<Seen>,
-                        hosted: &std::sync::Arc<Hosted>,
-                        prepared: Option<&crate::texevents::opt59::Prepared>| -> Option<usize> {
+        fn find<'a>(
+            index: &mut crate::mips::BurstIndex,
+            seen: &mut Vec<Seen<'a>>,
+            hosted: &'a std::sync::Arc<Hosted>,
+            prepared: Option<&crate::texevents::opt59::Prepared>,
+            borrow: bool,
+        ) -> Option<usize> {
+            if borrow && seen.last().is_some_and(|s| std::sync::Arc::ptr_eq(&s.hosted, hosted)) {
+                return Some(seen.len() - 1);
+            }
             if let Some(i) = index.lookup(hosted, || seen.iter().position(|s| std::sync::Arc::ptr_eq(&s.hosted, hosted))) {
                 return Some(i);
             }
-            let texture = hosted.mip_texture(prepared)?.clone();
+            let texture = hosted.mip_texture(prepared)?;
             let state = if hosted.ready() { hosted.rest() } else { D3D12_RESOURCE_STATE_COPY_DEST };
             index.inserted(hosted, seen.len());
-            seen.push(Seen { hosted: hosted.clone(), texture, state });
+            let (hosted, texture) = if borrow {
+                (Cow::Borrowed(hosted), Cow::Borrowed(texture))
+            } else {
+                (Cow::Owned(hosted.clone()), Cow::Owned(texture.clone()))
+            };
+            seen.push(Seen { hosted, texture, state });
             Some(seen.len() - 1)
-        };
-        fn move_to(seen: &mut [Seen], i: usize, state: D3D12_RESOURCE_STATES, barriers: &mut Vec<D3D12_RESOURCE_BARRIER>) {
+        }
+        fn move_to(seen: &mut [Seen<'_>], i: usize, state: D3D12_RESOURCE_STATES, barriers: &mut Vec<D3D12_RESOURCE_BARRIER>) {
             if seen[i].state != state {
                 tx::record(|m| m.mip_barriers += 1);
                 barriers.push(transition(&seen[i].texture, seen[i].state, state));
@@ -9132,7 +9150,8 @@ impl Host {
             fail(format_args!("no host list for the mip handles' copies"));
         };
         crate::cardzones::layer(&list, true, "layer: mip handles' copies");
-        let mut seen: Vec<Seen> = Vec::new();
+        let mut index = crate::mips::BurstIndex::new(ops.len(), crate::opt47::enabled(42));
+        let mut seen = Vec::new();
         let mut shows = Vec::new();
         let mut buffers = Vec::new();
         let mut slow_uploads = Vec::new();
@@ -9147,7 +9166,7 @@ impl Host {
                         Op::Upload { into, buffer, copies, slow, lease, bytes, prepared } => {
                             tx::record(|m| m.mip_uploads += 1);
                             buffers.push(buffer.clone());
-                            let Some(i) = find(&mut seen, into, prepared.as_deref()) else { continue };
+                            let Some(i) = find(&mut index, &mut seen, into, prepared.as_deref(), borrow) else { continue };
                             tx::record(|m| {
                                 m.mip_bytes += *bytes;
                                 m.mip_upload_subs += copies.len() as u64;
@@ -9169,7 +9188,7 @@ impl Host {
                             }
                             for &(subresource, footprint) in copies {
                                 let to = D3D12_TEXTURE_COPY_LOCATION {
-                                    pResource: std::mem::transmute_copy(&seen[i].texture),
+                                    pResource: std::mem::transmute_copy(seen[i].texture.as_ref()),
                                     Type: D3D12_TEXTURE_COPY_TYPE_SUBRESOURCE_INDEX,
                                     Anonymous: D3D12_TEXTURE_COPY_LOCATION_0 { SubresourceIndex: subresource },
                                 };
@@ -9183,7 +9202,10 @@ impl Host {
                         }
                         Op::Copy { from, into, subresources } => {
                             tx::record(|m| m.mip_copies += 1);
-                            let (Some(f), Some(i)) = (find(&mut seen, from, None), find(&mut seen, into, None)) else {
+                            let (Some(f), Some(i)) = (
+                                find(&mut index, &mut seen, from, None, borrow),
+                                find(&mut index, &mut seen, into, None, borrow),
+                            ) else {
                                 continue;
                             };
                             tx::record(|m| m.mip_copy_subs += subresources.len() as u64);
@@ -9195,12 +9217,12 @@ impl Host {
                             }
                             for &(source, destination) in subresources {
                                 let to = D3D12_TEXTURE_COPY_LOCATION {
-                                    pResource: std::mem::transmute_copy(&seen[i].texture),
+                                    pResource: std::mem::transmute_copy(seen[i].texture.as_ref()),
                                     Type: D3D12_TEXTURE_COPY_TYPE_SUBRESOURCE_INDEX,
                                     Anonymous: D3D12_TEXTURE_COPY_LOCATION_0 { SubresourceIndex: destination },
                                 };
                                 let from = D3D12_TEXTURE_COPY_LOCATION {
-                                    pResource: std::mem::transmute_copy(&seen[f].texture),
+                                    pResource: std::mem::transmute_copy(seen[f].texture.as_ref()),
                                     Type: D3D12_TEXTURE_COPY_TYPE_SUBRESOURCE_INDEX,
                                     Anonymous: D3D12_TEXTURE_COPY_LOCATION_0 { SubresourceIndex: source },
                                 };
@@ -9208,7 +9230,7 @@ impl Host {
                             }
                         }
                         Op::Shows { handle, hosted } => {
-                            let _ = find(&mut seen, hosted, None);
+                            let _ = find(&mut index, &mut seen, hosted, None, borrow);
                             shows.push((*handle, hosted.clone()));
                         }
                     }
@@ -9248,6 +9270,9 @@ impl Host {
         }
         tx::record(|m| {
             m.mip_textures += seen.len() as u64;
+            if borrow {
+                m.tx70_mip_borrowed += seen.len() as u64;
+            }
             m.shows += shows.len() as u64;
         });
         tx::site(Site::Publish);

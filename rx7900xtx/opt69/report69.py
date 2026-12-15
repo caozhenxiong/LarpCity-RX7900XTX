@@ -364,3 +364,4 @@ def collect(stem, meta, tables, schedule, save):
     lines = describe(stem, meta, version, rgp, route_rows, margins, phases, hot, pairs, baseline)
     Path(f"{stem}.opt69.md").write_text("\n".join(lines)+"\n", encoding="utf-8")
     print(f"Opt69: {stem}.opt69.md")
+    return outputs

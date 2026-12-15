@@ -1,4 +1,4 @@
-# Dot-sourced only by Opt69 Diagnose. All game, trace and CLI paths are local.
+# Dot-sourced by Opt69 and opt-in Opt70 Diagnose. All game, trace and CLI paths are local.
 # The request follows two completed windows. It cannot identify the captured
 # frame in advance, and the overlapping diagnostic run must never be scored.
 function New-Rgp68Route {
@@ -97,8 +97,66 @@ function Write-Rgp68Event {
     } catch { Write-Warning "RGP log unavailable. $($_.Exception.Message)" }
 }
 
+function Get-Rgp68Options {
+    param([ValidateSet('Legacy','Timeline','Counters','Instructions')][string]$Profile)
+    if ($Profile -eq 'Legacy') { return '--rgp-instruction-tracing' }
+    $options = '--rgp-sqtt-buffer-size low'
+    if ($Profile -eq 'Counters') { $options += ' --rgp-counter-collection' }
+    if ($Profile -eq 'Instructions') { $options += ' --rgp-instruction-tracing' }
+    return $options
+}
+
+# Opt70 observes two independent one-second PDH samples. Missing values, a
+# sampling pause or a rapid fall in available commit must not arm a capture.
+function Update-Rgp68Margin {
+    param($Panel, [string]$Sample, [long]$Tick = [Diagnostics.Stopwatch]::GetTimestamp())
+    $fields = $Sample.Split(',')
+    $prev = $Panel.Margin
+    $elapsed = ($Tick - [long]$Panel.Tick) / [double][Diagnostics.Stopwatch]::Frequency
+    $Panel.Tick = $Tick
+    $Panel.Margin = $null
+    $Panel.Guard = 'missing_commit'
+    if ($fields.Length -lt 10 -or $fields[8] -cnotmatch '^\d{1,10}(\.\d+)?$') { return }
+    $Panel.Margin = [double]::Parse($fields[8],[Globalization.CultureInfo]::InvariantCulture)
+    if ($Panel.Margin -lt 4096) { $Panel.Guard = 'low_commit' }
+    elseif ($null -eq $prev -or $prev -lt 4096 -or $elapsed -lt 0.5 -or $elapsed -gt 2.5) { $Panel.Guard = 'need_two_samples' }
+    elseif (($prev - $Panel.Margin) / $elapsed -gt 512) { $Panel.Guard = 'falling_commit' }
+    else { $Panel.Guard = 'ready' }
+}
+
+function Get-Rgp68Progress {
+    param([string]$Path)
+    try {
+        $file = [IO.File]::Open($Path,'Open','Read',([IO.FileShare]::ReadWrite -bor [IO.FileShare]::Delete))
+        try {
+            $size = [int][Math]::Min([long]8192,$file.Length)
+            $file.Position = $file.Length - $size
+            $buf = [byte[]]::new($size)
+            $read = $file.Read($buf,0,$size)
+            $hits = [regex]::Matches([Text.Encoding]::ASCII.GetString($buf,0,$read),'(\d{1,3})%\s+([\d.]+)\s*/\s*([\d.]+)\s+MB')
+            if ($hits.Count) {
+                $parts = $hits[$hits.Count-1].Groups
+                return "percent=$($parts[1].Value) received_mb=$($parts[2].Value) total_mb=$($parts[3].Value)"
+            }
+        } finally { $file.Dispose() }
+    } catch {}
+    return 'percent=unknown'
+}
+
+function Write-Rgp68Exit {
+    param($Panel)
+    if ($Panel.ExitRecorded) { return }
+    $Panel.ExitRecorded = $true
+    $code = $Panel.Process.ExitCode
+    if ($code -ne 0 -or (!$Panel.Report -and !$Panel.Stopped)) { $Panel.Failed = $true }
+    $stage = if ($Panel.Report) { 'transfer' } else { 'wait' }
+    $progress = Get-Rgp68Progress "$($Panel.Capture).txt"
+    Write-Rgp68Event $Panel "exit stage=$stage code=$code hex=$('0x{0:X8}' -f [int]$code) $progress"
+}
+
 function Start-Rgp68 {
-    param([string]$Cli, [string]$Capture, [ValidateSet('High','Low')][string]$Band = 'High', [int]$FixedFrame = 0)
+    param([string]$Cli, [string]$Capture, [ValidateSet('High','Low')][string]$Band = 'High', [int]$FixedFrame = 0,
+          [ValidateSet('Legacy','Timeline','Counters','Instructions')][string]$Profile = 'Legacy')
     $panel = $null
     try {
         $Capture = [IO.Path]::GetFullPath($Capture)
@@ -107,10 +165,13 @@ function Start-Rgp68 {
             throw 'Expected a new .rgp and trigger path.'
         }
         $panel = @{
+            Profile = $Profile; Guarded = ($Profile -ne 'Legacy'); Guard = 'missing_commit'; Skipped = 0
+            ExitRecorded = $false; Margin = $null; Tick = 0
             Capture = $Capture; Route = New-Rgp68Route $Band; Fixed = $FixedFrame; Report = 0
             Process = [Diagnostics.Process]::new(); Failed = $false; Stopped = $false; Started = $false
             Warned = $false; OutFile = $null; ErrFile = $null; OutTask = $null; ErrTask = $null
         }
+        if ($FixedFrame -and $panel.Guarded) { throw 'Guarded capture requires a sampled route.' }
         if ($FixedFrame -and $FixedFrame -lt 5) { throw 'Fixed-frame RGP needs a frame >=5.' }
         $cliFile = Get-Item -LiteralPath $Cli -ErrorAction Stop
         if ($cliFile.Name -ne 'RadeonDeveloperPanelCLI.exe' -or
@@ -128,7 +189,7 @@ function Start-Rgp68 {
         $si = $p.StartInfo
         $si.FileName = $cliFile.FullName
         $si.WorkingDirectory = $cliFile.DirectoryName
-        $si.Arguments = '--mode profiling --process larp-base --rgp-capture-mode frame --rgp-instruction-tracing --output "' + $Capture + '"'
+        $si.Arguments = '--mode profiling --process larp-base --rgp-capture-mode frame ' + (Get-Rgp68Options $Profile) + ' --output "' + $Capture + '"'
         if ($FixedFrame) { $si.Arguments += " --rgp-auto-capture frame:$FixedFrame" }
         $si.UseShellExecute = $false
         $si.CreateNoWindow = $true
@@ -142,7 +203,7 @@ function Start-Rgp68 {
         $panel.ErrTask = $p.StandardError.BaseStream.CopyToAsync($panel.ErrFile)
         $p.StandardInput.AutoFlush = $true
         if ($p.WaitForExit(1500)) { throw "AMD CLI exited at startup, code $($p.ExitCode)." }
-        Write-Rgp68Event $panel "ready band=$($panel.Route.Band) fixed=$FixedFrame pid=$($p.Id)"
+        Write-Rgp68Event $panel "ready band=$($panel.Route.Band) fixed=$FixedFrame pid=$($p.Id) profile=$Profile"
         if ($FixedFrame) { Write-Host "AMD RGP at frame $FixedFrame. Scene load unknown." }
         else { Write-Host "AMD RGP waiting for sustained $Band streaming at heavy draw load." }
         return $panel
@@ -163,8 +224,13 @@ function Test-Rgp68Target {
 }
 
 function Invoke-Rgp68Sample {
-    param($Panel, [string]$LogFile, [int]$GamePid)
-    if (!$Panel -or $Panel.Stopped -or $Panel.Failed -or $Panel.Fixed -or $Panel.Report) { return }
+    param($Panel, [string]$LogFile, [int]$GamePid, [string]$Sample)
+    if (!$Panel -or $Panel.Stopped -or $Panel.Failed -or $Panel.Fixed -or $Panel.ExitRecorded) { return }
+    if ($Panel.Guarded) {
+        if ($Panel.Process.HasExited) { Write-Rgp68Exit $Panel; return }
+        if (!$Panel.Report) { Update-Rgp68Margin $Panel $Sample }
+    }
+    if ($Panel.Report) { return }
     if ($Panel.Process.HasExited) {
         $Panel.Failed = $true
         Write-Rgp68Event $Panel "error stage=wait code=$($Panel.Process.ExitCode)"
@@ -197,13 +263,18 @@ function Invoke-Rgp68Sample {
     }
     $selection = Read-Rgp68Selection $route $chunk
     if (!$selection) { return }
+    if ($Panel.Guarded -and $Panel.Guard -ne 'ready') {
+        $Panel.Skipped++
+        Write-Rgp68Event $Panel "skip reason=$($Panel.Guard) margin_mib=$($Panel.Margin) $selection"
+        return
+    }
     try {
         if (!(Test-Rgp68Target $GamePid)) {
             throw 'Ambiguous game process.'
         }
         $Panel.Process.StandardInput.WriteLine('c')
         $Panel.Report = $route.Last
-        Write-Rgp68Event $Panel "request band=$($route.Band) $selection"
+        Write-Rgp68Event $Panel "request band=$($route.Band) $selection profile=$($Panel.Profile) margin_mib=$($Panel.Margin)"
         Write-Host "AMD RGP requested ($selection). Keep driving through the same scene."
     } catch {
         $Panel.Failed = $true
@@ -239,13 +310,25 @@ function Stop-Rgp68 {
         }
         if ($Panel.OutFile) { $Panel.OutFile.Dispose() }
         if ($Panel.ErrFile) { $Panel.ErrFile.Dispose() }
+        if ($Panel.Started -and $Panel.Guarded) {
+            if ($p.HasExited) { Write-Rgp68Exit $Panel }
+            else { $Panel.Failed = $true }
+        }
         $p.Dispose()
     }
     $file = Get-Item -LiteralPath $Panel.Capture -ErrorAction SilentlyContinue
     $bytes = if ($file) { $file.Length } else { 0 }
     $status = if ($Panel.Failed) { 'unavailable' }
+        elseif (!$Panel.Report -and $Panel.Skipped) { 'commit_guard' }
         elseif (!$Panel.Report -and !$Panel.Fixed) { 'no_trigger' }
         elseif ($bytes -gt 0) { 'file' } else { 'no_output' }
+    if ($Panel.Guarded -and $Panel.Report) {
+        $progress = Get-Rgp68Progress "$($Panel.Capture).txt"
+        Write-Rgp68Event $Panel "progress $progress"
+        if ($status -eq 'file' -and $progress -match '^percent=(\d+) ' -and [int]$Matches[1] -lt 100) {
+            $status = 'incomplete'
+        }
+    }
     Write-Rgp68Event $Panel "result status=$status band=$($Panel.Route.Band) report=$($Panel.Report) bytes=$bytes fixed=$($Panel.Fixed)"
     if ($status -eq 'file') { Write-Host "AMD capture saved for inspection: $($Panel.Capture)" }
     elseif (!$Panel.Failed) { Write-Warning "AMD capture: $status. Built-in diagnostic results retained." }

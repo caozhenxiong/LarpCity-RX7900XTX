@@ -759,9 +759,10 @@ fn pipeline_in<T>(
                 let _call = call("load", name);
                 create(Some(&blob))
             };
+            let driver = created.elapsed();
+            super::make::opt70::attempt(true, made.is_ok(), driver);
             match made {
                 Ok(pso) => {
-                    let driver = created.elapsed();
                     COUNTS.with_blob[kind].add(driver);
                     note_in_play(true, driver);
                     COUNTS.blob_bytes[kind].fetch_add(blob.len() as u64, Relaxed);
@@ -806,9 +807,11 @@ fn pipeline_in<T>(
     let created = Instant::now();
     let pso = {
         let _call = call("make", name);
-        create(None)?
+        create(None)
     };
     let driver = created.elapsed();
+    super::make::opt70::attempt(false, pso.is_ok(), driver);
+    let pso = pso?;
     COUNTS.without[kind].add(driver);
     note_in_play(false, driver);
     MADE.fetch_add(1, Relaxed);

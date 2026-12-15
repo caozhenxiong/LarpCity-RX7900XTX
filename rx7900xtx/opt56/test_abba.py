@@ -123,11 +123,11 @@ class Scorer(unittest.TestCase):
         with self.assertRaisesRegex(ValueError, "runtime mismatch"):
             compare(self.stems)
 
-    def frozen(self, bundle=True):
+    def frozen(self, bundle=True, opt70=False):
         for i, base in enumerate(self.stems):
             self.write(i)
             b = int(i in (1, 2))
-            active, mip = (b, 1) if bundle else (1, b)
+            active, mip = (1, 1) if opt70 else ((b, 1) if bundle else (1, b))
             info, log, warm = (Path(str(base) + k) for k in (".run.txt", ".log", ".warm67.log"))
             switches = dict(drain61=active, gaps62=0, prepare63=active, phases64=0,
                             pso65=active, late66=0, recheck67=active)
@@ -157,7 +157,78 @@ class Scorer(unittest.TestCase):
             if active:
                 data += ("Opt61 lifecycle phase=finish drained=1 target_valid=1 callback_done=1 deadline=0 reason=target_met\n"
                          f"Opt63 prepare report=1 enabled={mip}\nOpt67 resources report=1\n")
+            if opt70:
+                info.write_text(info.read_text().replace(
+                    "edition=67", "edition=70\nband68=Off\ngpu69=0\nbaseline69=0\nfsr68=4.1.2\n"
+                    f"pso70={b}\ntexture70={b}\nprobe70=0\namd70=Off\nbaseline70={1-b}"))
+                data = data.replace("launch LARP_", "launch LARP_OPT36_PSO=1 LARP_OPT69_GPU=0 "
+                                    f"LARP_OPT70_PSO={b} LARP_OPT70_TEXTURE={b} LARP_OPT70_PROBE=0 LARP_")
+                if b:
+                    data += "Opt70 pso policy exact=21 retries_per_key=1 events_per_kind=512\n"
             log.write_text(data)
+
+    def test_opt70_requires_a_separate_frozen_pair(self):
+        self.frozen()
+        with self.assertRaisesRegex(ValueError, "edition=70"):
+            compare(self.stems, trial="opt70")
+        self.frozen(opt70=True)
+        rows = {(g, k): vals for g, k, *vals in compare(self.stems, trial="opt70")}
+        self.assertEqual(rows["route", "windows"][:4], [5] * 4)
+        for trial in ("mip", "bundle"):
+            with self.subTest(trial=trial), self.assertRaisesRegex(ValueError, "trial opt70"):
+                compare(self.stems, trial=trial)
+        with self.assertRaisesRegex(ValueError, "Opt70 frozen Play leg"):
+            compare([self.stems[i] for i in (1, 0, 3, 2)], trial="opt70")
+
+    def test_opt70_checks_both_legs_and_inherited_launch_switches(self):
+        self.frozen(opt70=True)
+        for i, ext, key, value in (
+                (3, "run.txt", "edition=70", "edition=69"),
+                (0, "run.txt", "baseline70=1", "baseline70=0"),
+                (2, "run.txt", "baseline70=0", "baseline70=1"),
+                (3, "run.txt", "pso70=0", "pso70=1"),
+                (1, "run.txt", "texture70=1", "texture70=0"),
+                (3, "run.txt", "probe70=0", "probe70=1"),
+                (2, "run.txt", "amd70=Off", "amd70=Timeline"),
+                (1, "run.txt", "frozen=1", "frozen=0"),
+                (1, "run.txt", "mip59=1", "mip59=0"),
+                (2, "run.txt", "band68=Off", "band68=High"),
+                (3, "run.txt", "baseline69=0", "baseline69=1"),
+                (2, "run.txt", "history_sha256=c", "history_sha256=b"),
+                (2, "log", "LARP_OPT36_PSO=1", "LARP_OPT36_PSO=0"),
+                (2, "log", "LARP_OPT69_GPU=0", "LARP_OPT69_GPU=1"),
+                (3, "log", "LARP_OPT70_PSO=0", "LARP_OPT70_PSO=1"),
+                (1, "log", "LARP_OPT70_TEXTURE=1", "LARP_OPT70_TEXTURE=0"),
+                (2, "log", "LARP_OPT70_PROBE=0", "LARP_OPT70_PROBE=1"),
+                (0, "log", "LARP_OPT70_PROBE=0", ""),
+                (1, "log", "LARP_OPT70_PSO=1", "LARP_OPT70_PSO=0 LARP_OPT70_PSO=1"),
+                (0, "log", "Opt67 reads", "Opt70 clocks window=1 valid=1\nOpt67 reads")):
+            with self.subTest(leg=i, key=key, value=value):
+                path = Path(str(self.stems[i]) + "." + ext)
+                original = path.read_text()
+                self.assertIn(key, original)
+                path.write_text(original.replace(key, value))
+                try:
+                    with self.assertRaises(ValueError):
+                        compare(self.stems, trial="opt70")
+                finally:
+                    path.write_text(original)
+
+    def test_opt70_rejects_os_error_1455_in_play_or_warmup(self):
+        self.frozen(opt70=True)
+        log, info, warm = (Path(str(self.stems[2]) + k) for k in (".log", ".run.txt", ".warm67.log"))
+        original = log.read_text()
+        message = '\nWARN larp_gpu::pager: streamed memory: refused error="(os error 1455)"\n'
+        log.write_text(original + message)
+        with self.assertRaisesRegex(ValueError, "1455"):
+            compare(self.stems, trial="opt70")
+        log.write_text(original + "\nOpt70 pso event=wait elapsed_us=1455\n")
+        self.assertTrue(compare(self.stems, trial="opt70"))
+        old = hashlib.sha256(warm.read_bytes()).hexdigest()
+        warm.write_text(warm.read_text() + message)
+        info.write_text(info.read_text().replace(old, hashlib.sha256(warm.read_bytes()).hexdigest()))
+        with self.assertRaisesRegex(ValueError, "1455"):
+            compare(self.stems, trial="opt70")
 
     def test_opt69_frozen_play_rejects_captures_and_experiments(self):
         self.frozen()

@@ -104,6 +104,7 @@ use crate::opt56::texture56 as tx56;
 
 mod opt55;
 pub(crate) mod opt59;
+pub(crate) mod opt70;
 pub(crate) use opt55::{Api55, PageLease, api55, report55};
 use opt55::Source;
 
@@ -597,10 +598,11 @@ impl Hosted {
         let texture = crate::resource::placed_host_texture(&self.title)?;
         let start = sample.then(crate::host::now_us);
         // SAFETY: plain queries on a live resource and device.
-        let (made, bytes) = unsafe {
-            let made = texture.GetDesc();
-            (made, host.device.GetResourceAllocationInfo(0, &[made]).SizeInBytes)
-        };
+        let made = unsafe { texture.GetDesc() };
+        let bytes = opt70::allocation(made, || {
+            // SAFETY: the same host device, node mask and actual texture description.
+            unsafe { host.device.GetResourceAllocationInfo(0, &[made]).SizeInBytes }
+        });
         if let Some(start) = start {
             *query_us = crate::host::now_us().saturating_sub(start);
         }
@@ -795,6 +797,10 @@ impl Registry {
     /// The title slot at `handle` is made from `view` of the texture
     /// `found` has, or (none) shows no texture of the registry.
     fn show(&mut self, handle: u64, view: &View, found: &Found) {
+        if opt70::active() && self.republish70(handle, view, found) {
+            tx56::record(|m| m.tx70_slot_reused += 1);
+            return;
+        }
         self.forget_slot(handle);
         let (Ok((hosted, _)), View::Placed(_, resource, desc)) = (&found.texture, view) else { return };
         let at = address(desc);
@@ -2206,7 +2212,16 @@ pub(crate) fn hold(handle: u64, key: u64, view: &View, for_draw: bool) -> Hold {
             Some(s) => (r.by_address.get(&s.address).and_then(|v| v.iter().find(|(h, _)| *h == handle)).map(|(_, old)| (s, old)), false),
             None => (r.lingering.get(&handle).map(|(s, old)| (s, old)), true),
         };
-        let Some(new) = r.entries.get(&address).filter(|e| e.key == new_key).map(|e| e.hosted.clone()) else {
+        // A successful find already matched address and the normalized
+        // resource key under this same registry lock. A miss (including a
+        // rejected mip range on a live entry) still needs the original lookup.
+        let entry = if opt70::active() && let Ok((hosted, _)) = &texture.texture {
+            tx56::record(|m| m.tx70_entry_hits += 1);
+            Some(hosted.clone())
+        } else {
+            r.entries.get(&address).filter(|e| e.key == new_key).map(|e| e.hosted.clone())
+        };
+        let Some(new) = entry else {
             let released = released && showing.is_some();
             // (Kept on the released texture; else made null.)
             if !released {

@@ -1313,6 +1313,60 @@ fn footprint(d: &D3D12_RESOURCE_DESC, sub: u32) -> Option<(D3D12_PLACED_SUBRESOU
     (bytes != u64::MAX && bytes > 0).then_some((footprint, rows, row_bytes, bytes))
 }
 
+#[test]
+#[ignore = "run alone on RX 7900 XTX with Opt48, once per LARP_OPT70_TEXTURE setting"]
+fn opt70_real_mip_upload_copy_and_overwrite() {
+    use crate::texevents::opt70;
+    larp_core::logging::init();
+    let host = crate::host::host().expect("D3D12");
+    assert!(crate::opt55::enabled(48));
+    {
+        let _scope = opt70::Scope::begin();
+        assert_eq!(opt70::active(), std::env::var("LARP_OPT70_TEXTURE").as_deref() == Ok("1"));
+    }
+    // Two real RGBA8 resources with identical descriptions. Loaded textures
+    // rest in a state that permits a direct read-back with Host::read_now.
+    let key = [3, 0, 0, 0, 64, 0, 64, 0x10001, 28, 1, 0, 0, 0, 0];
+    let shape = crate::texevents::handle_shape(&key, 0).expect("shape");
+    let source = Hosted::for_loaded(&shape).unwrap();
+    let dest = Hosted::for_loaded(&shape).unwrap();
+    let (fp, rows, row_bytes, bytes) = footprint(source.desc(), 0).unwrap();
+    assert_eq!((rows, row_bytes), (64, 256));
+    let upload = |marker| {
+        let (buffer, data) = host.upload_buffer(crate::hostmem::Pool::Upload, bytes).unwrap();
+        // SAFETY: this private upload owns the entire mapped range, unused so far.
+        unsafe { data.write_bytes(marker, bytes as usize) };
+        Op::Upload {
+            into: source.clone(), prepared: None, buffer, lease: None,
+            copies: vec![(0, fp)], bytes, slow: None,
+        }
+    };
+    queue([
+        upload(0x25),
+        Op::Copy { from: source.clone(), into: dest.clone(), subresources: vec![(0, 0)] },
+        upload(0xda),
+    ]);
+    let list = host.new_list().expect("list");
+    list.close();
+    host.execute(&[&list]);
+    list.release();
+    assert!(!opt70::active());
+    for (texture, marker) in [(&source, 0xda), (&dest, 0x25)] {
+        assert!(texture.ready());
+        let resource = texture.made().unwrap();
+        // SAFETY: the live texture pins this resource.
+        let actual = unsafe { resource.GetDesc() };
+        // SAFETY: a plain query for the device used to make it.
+        let size = unsafe { host.device.GetResourceAllocationInfo(0, &[actual]) }.SizeInBytes;
+        assert_eq!(texture.bytes(), Some(size));
+        let read = host.read_now(resource, &[(0, fp)], bytes).expect("GPU readback");
+        for row in 0..rows as usize {
+            let offset = row * fp.Footprint.RowPitch as usize;
+            assert!(read[offset..offset + row_bytes as usize].iter().all(|b| *b == marker));
+        }
+    }
+}
+
 /// `layout` with the levels `pieces` names of slice `slice` placed where they
 /// lie in a buffer that holds the range's image from `offset`, `len` bytes:
 /// one slice of the buffer's size, those levels at their offsets in it (the

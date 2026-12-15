@@ -3355,6 +3355,10 @@ fn buffer_uav(
 pub(crate) fn in_texture(texture: &ID3D12Resource, words: &[u32; 10], at: usize, unordered: bool) -> bool {
     // SAFETY: a live resource.
     let d = unsafe { texture.GetDesc() };
+    in_texture_desc(&d, words, at, unordered)
+}
+
+fn in_texture_desc(d: &D3D12_RESOURCE_DESC, words: &[u32; 10], at: usize, unordered: bool) -> bool {
     let mips = u32::from(d.MipLevels).max(1);
     let depth = u32::from(d.DepthOrArraySize).max(1);
     let within = |first: u32, count: u32, of: u32| first < of && (count == u32::MAX || (count > 0 && count <= of - first));
@@ -3416,10 +3420,14 @@ pub(crate) fn view_words<T>(desc: &T) -> [u32; 10] {
 /// shortcut: such a view (sRGB of UNORM, say) reads without its
 /// conversion; cast with castable formats if colors come out wrong
 /// (counted by pair in the format views' line).
-fn fits(texture: &ID3D12Resource, mut format: Option<&mut DXGI_FORMAT>, unordered: bool, casts: &[u32]) -> bool {
-    use crate::resource::{DEPTH_FORMATS, family};
+fn fits(texture: &ID3D12Resource, format: Option<&mut DXGI_FORMAT>, unordered: bool, casts: &[u32]) -> bool {
     // SAFETY: a live resource.
     let d = unsafe { texture.GetDesc() };
+    fits_desc(&d, format, unordered, casts)
+}
+
+fn fits_desc(d: &D3D12_RESOURCE_DESC, mut format: Option<&mut DXGI_FORMAT>, unordered: bool, casts: &[u32]) -> bool {
+    use crate::resource::{DEPTH_FORMATS, family};
     let allowed = if unordered {
         d.Flags.0 & D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS.0 != 0
     } else {
@@ -3860,7 +3868,19 @@ fn make_event_found(
         return None;
     };
     let mut desc = srv_desc(&words);
-    if !fits(texture, Some(&mut desc.Format), false, &[]) || !in_texture(texture, &view_words(&desc), 4, false) {
+    let allowed = if crate::texevents::opt70::active() {
+        // Validate the adjusted view against this resource's actual,
+        // immutable description. Never cache the SRV or skip the write.
+        // SAFETY: hosted pins the live resource through both checks.
+        let actual = unsafe { texture.GetDesc() };
+        fits_desc(&actual, Some(&mut desc.Format), false, &[]) && {
+            crate::opt56::texture56::record(|m| m.tx70_desc_saved += 1);
+            in_texture_desc(&actual, &view_words(&desc), 4, false)
+        }
+    } else {
+        fits(texture, Some(&mut desc.Format), false, &[]) && in_texture(texture, &view_words(&desc), 4, false)
+    };
+    if !allowed {
         #[cfg(feature = "diagnostics")]
         crate::nullviews::made(crate::nullviews::REFUSED);
         return None;
@@ -4408,6 +4428,28 @@ fn give_back<T>(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn opt70_shared_resource_description_still_checks_format_flags_mips_and_slices() {
+        let mut actual = D3D12_RESOURCE_DESC {
+            Format: DXGI_FORMAT_R8G8B8A8_UNORM,
+            DepthOrArraySize: 3,
+            MipLevels: 5,
+            ..Default::default()
+        };
+        let mut view = DXGI_FORMAT_R8G8B8A8_UNORM_SRGB;
+        assert!(fits_desc(&actual, Some(&mut view), false, &[]));
+        assert_eq!(view, actual.Format);
+        let mut words = [28, 5, 0x1688, 0, 2, 3, 1, 2, 0, 0];
+        assert!(in_texture_desc(&actual, &words, 4, false));
+        words[5] = 4;
+        assert!(!in_texture_desc(&actual, &words, 4, false));
+        words[5] = u32::MAX;
+        words[7] = 3;
+        assert!(!in_texture_desc(&actual, &words, 4, false));
+        actual.Flags = D3D12_RESOURCE_FLAG_DENY_SHADER_RESOURCE;
+        assert!(!fits_desc(&actual, Some(&mut view), false, &[]));
+    }
 
     #[test]
     fn only_a_view_the_title_made_empty_has_no_elements_on_the_host() {

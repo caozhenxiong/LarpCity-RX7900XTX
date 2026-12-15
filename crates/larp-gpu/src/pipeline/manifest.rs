@@ -51,8 +51,12 @@ const STALE: &str = "another build's, replaced at the next save";
 /// Variables of these names change nothing a blob's name follows from:
 /// runtime knobs, logging, stall and crash diagnostics, and this switch
 /// itself.
-const RUNTIME_ONLY: [&str; 22] = [
+const RUNTIME_ONLY: [&str; 25] = [
     // Extra timestamp attribution and argument snapshots, no codegen.
+    // Scheduling and instrumentation only. No bytecode or PSO descriptor changes.
+    "LARP_OPT70_PSO",
+    "LARP_OPT70_TEXTURE",
+    "LARP_OPT70_PROBE",
     "LARP_OPT69_GPU",
     // Recording dimensions and making the history read-only change no
     // descriptor, shader or PSO. Keep the existing Opt65 manifest reusable.

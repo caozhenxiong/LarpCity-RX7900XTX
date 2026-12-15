@@ -1,9 +1,11 @@
-# Shared launcher for the standalone Opt56, Opt60, Opt67 and Opt69 packages. Scoring never starts timestamp capture.
+# Shared launcher for the standalone Opt56, Opt60, Opt67, Opt69 and Opt70 packages. Scoring never starts timestamp capture.
 param(
     [switch]$CheckOnly, [switch]$Intro, [switch]$Diagnose, [switch]$Rgp,
     [switch]$Opt60Baseline, [switch]$WarmOnly, [switch]$NoReadback, [switch]$Retain,
     [switch]$NoPrepare, [switch]$BaselineHints, [switch]$LegacySampling, [switch]$MirrorLookup,
     [switch]$FreezeHints, [switch]$ThawHints, [switch]$FrozenTrial,
+    [switch]$Opt69Baseline, [switch]$NoPso70, [switch]$NoTexture70, [switch]$NoProbe70,
+    [ValidateSet('Timeline','Counters','Instructions')][string]$AmdProfile,
     [switch]$Opt67Baseline, [ValidateSet('High','Low','Off')][string]$Band='High',
     [ValidateSet('Quality','Balanced','Fsr316','Fsr234')][string]$Experiment
 )
@@ -11,7 +13,7 @@ $ErrorActionPreference = 'Stop'
 if (![Environment]::Is64BitProcess) { throw 'Start in 64-bit Windows PowerShell.' }
 if (($CheckOnly -and $WarmOnly) -or ($Rgp -and ($Diagnose -or $WarmOnly))) { throw 'Choose only one check, warmup or capture mode.' }
 if (($NoReadback -and !$Diagnose) -or ($Retain -and ($Rgp -or $WarmOnly)) -or
-    ($Diagnose -and $WarmOnly -and [IO.Path]::GetFileName($PSCommandPath) -notin 'Launch-Opt67.ps1','Launch-Opt69.ps1')) {
+    ($Diagnose -and $WarmOnly -and [IO.Path]::GetFileName($PSCommandPath) -notin 'Launch-Opt67.ps1','Launch-Opt69.ps1','Launch-Opt70.ps1')) {
     throw 'NoReadback requires Diagnose. Check profile and warmup compatibility.'
 }
 $Case = if ($Retain) { 'Retain' } else { 'Default' }
@@ -28,10 +30,27 @@ $cache = Join-Path $here 'cache'
 $logs = Join-Path $here 'logs'
 $checks = Join-Path $here 'checks'
 $shaders = Join-Path $bin 'shader-replace'
-$edition69 = [IO.Path]::GetFileName($PSCommandPath) -eq 'Launch-Opt69.ps1'
+$edition70 = [IO.Path]::GetFileName($PSCommandPath) -eq 'Launch-Opt70.ps1'
+$edition69 = $edition70 -or [IO.Path]::GetFileName($PSCommandPath) -eq 'Launch-Opt69.ps1'
 $edition67 = $edition69 -or [IO.Path]::GetFileName($PSCommandPath) -eq 'Launch-Opt67.ps1'
 $edition60 = $edition67 -or [IO.Path]::GetFileName($PSCommandPath) -eq 'Launch-Opt60.ps1'
-$edition = if ($edition69) { 'Opt69' } elseif ($edition67) { 'Opt67' } elseif ($edition60) { 'Opt60' } else { 'Opt56' }
+$edition = if ($edition70) { 'Opt70' } elseif ($edition69) { 'Opt69' } elseif ($edition67) { 'Opt67' } elseif ($edition60) { 'Opt60' } else { 'Opt56' }
+if (!$edition70 -and ($Opt69Baseline -or $NoPso70 -or $NoTexture70 -or $NoProbe70 -or $AmdProfile)) {
+    throw 'These controls require Opt70.'
+}
+if ($edition70) {
+    if ($Rgp -or $Opt67Baseline -or $Opt60Baseline) { throw 'Use -Opt69Baseline or a dedicated -AmdProfile on Opt70.' }
+    if ($Opt69Baseline -and ($NoPso70 -or $NoTexture70 -or $NoProbe70 -or $AmdProfile -or $Experiment)) {
+        throw 'The Opt69 control already disables all Opt70 changes.'
+    }
+    if ($AmdProfile -and (!$Diagnose -or $WarmOnly -or $Band -eq 'Off' -or $NoReadback -or $LegacySampling)) {
+        throw 'AMD profiles require a separate Diagnose run with adaptive sampling and High or Low.'
+    }
+    if (!$AmdProfile) {
+        if ($PSBoundParameters.ContainsKey('Band') -and $Band -ne 'Off') { throw 'Choose -AmdProfile explicitly before enabling an AMD capture.' }
+        $Band='Off'
+    }
+}
 if (($Opt67Baseline -or $PSBoundParameters.ContainsKey('Band')) -and (!$edition69 -or !$Diagnose)) {
     throw 'Use Opt69 Diagnose for -Band or -Opt67Baseline.'
 }
@@ -67,6 +86,11 @@ if ($Opt60Baseline -and !$edition67) {throw 'Opt60Baseline requires Opt67.'}
 if (!$edition60 -and ($NoPrepare -or $BaselineHints -or $LegacySampling -or $MirrorLookup)) { throw 'Opt60 switches require Opt60.' }
 $mode = $edition
 if ($Experiment) { $mode += "-Experiment-$Experiment" }
+if ($Opt69Baseline) { $mode += '-Baseline69' }
+if ($AmdProfile) { $mode += "-AMD-$AmdProfile-$Band" }
+if ($NoPso70) { $mode += '-NoPso70' }
+if ($NoTexture70) { $mode += '-NoTexture70' }
+if ($NoProbe70) { $mode += '-NoProbe70' }
 if ($Opt67Baseline) { $mode += '-Baseline67' }
 if ($Case -ne 'Default') { $mode += "-$Case" }
 if ($Diagnose) { $mode += '-Diagnose' }
@@ -184,6 +208,7 @@ if ($edition60) { $keys += @('learnpso','mip59','sample60','mirror59') }
 $capacity = $null
 $features67 = [ordered]@{drain61='DRAIN';gaps62='GAPS';prepare63='PREPARE';phases64='PHASES';pso65='PSO';late66='LATE';recheck67='RECHECK'}
 if ($edition67) { $keys += @($features67.Keys) }
+if ($edition70) { $keys += @('pso70','texture70','probe70') }
 if ($edition69) { $keys += @('rgp68','gpu69') }
 foreach ($entry in Get-Content -LiteralPath (Join-Path $here "$edition.ini")) {
     $item=($entry -replace '[;#].*$','').Trim()
@@ -230,6 +255,7 @@ if ($edition69) {
     $ready = $Diagnose -and !$Opt67Baseline -and $env:LARP_OPT66_LATE -eq '1' -and $env:LARP_OPT64_PHASES -eq '1'
     $auto68 = $ready -and $Band -ne 'Off' -and $switches.rgp68 -eq '1' -and !$WarmOnly
     $env:LARP_OPT69_GPU = [string][int]($ready -and $switches.gpu69 -eq '1')
+    if ($AmdProfile -and !$auto68) { throw 'Selected AMD profile requires rgp68 and adaptive diagnostics.' }
     if (!$auto68) { $Band='Off' }
     if ($auto68) {
         . (Join-Path $checks 'Capture-Opt68.ps1')
@@ -237,13 +263,20 @@ if ($edition69) {
     }
     Write-Host "Opt68 RGP target=$Band / Opt69 GPU attribution=$env:LARP_OPT69_GPU"
 }
+if ($edition70) {
+    $env:LARP_OPT70_PSO = [string][int](!$Opt69Baseline -and !$NoPso70 -and $switches.pso70 -eq '1' -and $env:LARP_OPT65_PSO -eq '1' -and $switches.pso -eq '1')
+    $env:LARP_OPT70_TEXTURE = [string][int](!$Opt69Baseline -and !$NoTexture70 -and $switches.texture70 -eq '1')
+    $env:LARP_OPT70_PROBE = [string][int](!$Opt69Baseline -and !$NoProbe70 -and !$AmdProfile -and !$NoReadback -and $switches.probe70 -eq '1' -and $env:LARP_OPT69_GPU -eq '1')
+    $profile70 = if ($AmdProfile) { $AmdProfile } else { 'Off' }
+    Write-Host "Opt70 PSO=$env:LARP_OPT70_PSO / texture=$env:LARP_OPT70_TEXTURE / probe=$env:LARP_OPT70_PROBE / AMD=$profile70"
+}
 function Update-LarpPriorityList([switch]$InspectOnly) {
     if ($FrozenTrial) {
         $null = Read-Trial67Freeze $here
         return
     }
     if ($edition60) {
-        & (Join-Path $checks 'Update-Opt60Hints.ps1') -HomeDir $here -Opt67:$edition67 -Opt69:$edition69 -InspectOnly:$InspectOnly -Baseline:($switches.learnpso -eq '0')
+        & (Join-Path $checks 'Update-Opt60Hints.ps1') -HomeDir $here -Opt67:$edition67 -Opt69:$edition69 -Opt70:$edition70 -InspectOnly:$InspectOnly -Baseline:($switches.learnpso -eq '0')
     } else {
         & (Join-Path $checks 'Update-Opt56Hints.ps1') -HomeDir $here -InspectOnly:$InspectOnly
     }
@@ -362,6 +395,11 @@ if ($Retain) { Write-Warning 'Opt59 is an experimental reference-retention chang
 if ($Diagnose) { Write-Host 'Adaptive GPU capture enabled. Diagnostic results are not scored.' }
 else { Write-Host 'Light frame, resource and Windows counters. No automatic GPU timestamps.' }
 if ($CheckOnly) {
+    if ($edition70) {
+        foreach ($tool in 'report70.py','hints70.py') {
+            if (!(Test-Path -LiteralPath (Join-Path $checks $tool) -PathType Leaf)) { throw "Missing $tool" }
+        }
+    }
     if ($edition69) {
         foreach ($tool in 'report69.py','baseline.csv','liveness.csv','Capture-Opt68.ps1','Trial-Opt68.ps1') {
             if (!(Test-Path -LiteralPath (Join-Path $checks $tool) -PathType Leaf)) { throw "Missing $tool" }
@@ -468,6 +506,12 @@ try {
         )
         if ($Experiment) { $runFields += @("source68_sha256=$trialHash","experiment68=$Experiment") }
     }
+    if ($edition70) {
+        $runFields = @($runFields | Where-Object { $_ -ne 'edition=69' }) + @(
+            'edition=70',"pso70=$env:LARP_OPT70_PSO","texture70=$env:LARP_OPT70_TEXTURE",
+            "probe70=$env:LARP_OPT70_PROBE","baseline70=$([int]$Opt69Baseline.IsPresent)","amd70=$profile70"
+        )
+    }
     $runFields | Set-Content -LiteralPath (Join-Path $logs "$stem.run.txt") -Encoding Ascii
     if ($Rgp) {
         if (Get-Process -Name RadeonDeveloperPanel,RadeonDeveloperPanelCLI -ErrorAction SilentlyContinue) {
@@ -477,7 +521,8 @@ try {
         $panel = Start-Rgp40 -Cli $cli -Capture $capture
     }
     if ($auto68) {
-        try { $panel = Start-Rgp68 -Cli $cli -Capture (Join-Path $logs "$stem.rgp") -Band $Band }
+        $captureMode = if ($edition70) { $AmdProfile } else { 'Legacy' }
+        try { $panel = Start-Rgp68 -Profile $captureMode -Cli $cli -Capture (Join-Path $logs "$stem.rgp") -Band $Band }
         catch { Write-Warning "External capture unavailable. $($_.Exception.Message)" }
     }
     $process = Start-Process -FilePath $exe -WorkingDirectory $here -ArgumentList $arguments -NoNewWindow -PassThru -RedirectStandardOutput $log -RedirectStandardError $stderr
@@ -490,15 +535,15 @@ try {
         $output.WriteLine([Opt40Trace.Probe]::Header)
         $probe = [Opt40Trace.Probe]::new($process)
         while (!$process.WaitForExit(1000)) {
+            $sample = $probe.Sample()
+            if ($sample) { $output.WriteLine($sample) }
             if ($panel) {
                 try {
-                    if ($auto68) { Invoke-Rgp68Sample -Panel $panel -LogFile $stderr -GamePid $process.Id }
+                    if ($auto68) { Invoke-Rgp68Sample -Panel $panel -Sample $sample -LogFile $stderr -GamePid $process.Id }
                     else { Invoke-Rgp40Sample -Panel $panel -LogFile $stderr }
                 }
                 catch { Write-Warning "RGP trigger unavailable. $($_.Exception.Message)" }
             }
-            $sample = $probe.Sample()
-            if ($sample) { $output.WriteLine($sample) }
         }
     } catch {
         if (!$process.HasExited) { Write-Warning "Sampler stopped while the game is still running. $($_.Exception.Message)" }
