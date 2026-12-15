@@ -96,6 +96,7 @@
 //! timestamp between, and the report scales what the first took.
 
 pub mod latency;
+pub(crate) mod opt71;
 mod phase;
 pub(crate) use phase::phases64;
 pub use phase::{phase_id, phase_sampling, phases_requested};

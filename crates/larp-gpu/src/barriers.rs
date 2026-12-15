@@ -1078,6 +1078,12 @@ pub(crate) fn title_groups(list: &HostList, count: u32, groups: *const u8) -> bo
             list.twin_out(&read.copies[*at], twin, *sub);
         }
         if !(read.kept.is_empty() && read.textures.is_empty()) {
+            crate::cardzones::opt71::barriers(list, read.kept.len() + read.textures.len(), false, || {
+                read.kept.iter().map(|b| b.access)
+                    .chain(read.textures.iter().map(|b| b.access))
+                    .filter(|a| (a[0] | a[1]) & ACCESS_UNORDERED_ACCESS != 0)
+                    .count()
+            });
             if !read.kept.is_empty() {
                 list.noted_barrier();
             }
@@ -1121,6 +1127,7 @@ pub(crate) fn title_transition(list: &HostList, resource: usize, subresource: u3
 /// The title's wait for earlier work (pipeline sync 0x420) on `list`: a
 /// global barrier ALL / COMMON to ALL / COMMON.
 pub(crate) fn sync_wait(list: &HostList) {
+    crate::cardzones::opt71::barriers(list, 1, true, || 0);
     list.noted_barrier();
     #[cfg(feature = "diagnostics")]
     crate::passes::by(stats::SITE_SYNC);

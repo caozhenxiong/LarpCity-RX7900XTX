@@ -51,7 +51,10 @@ const STALE: &str = "another build's, replaced at the next save";
 /// Variables of these names change nothing a blob's name follows from:
 /// runtime knobs, logging, stall and crash diagnostics, and this switch
 /// itself.
-const RUNTIME_ONLY: [&str; 25] = [
+const RUNTIME_ONLY: [&str; 27] = [
+    // Queue accounting and a CPU-only binding plan leave the PSO intact.
+    "LARP_OPT71",
+    "LARP_OPT73",
     // Extra timestamp attribution and argument snapshots, no codegen.
     // Scheduling and instrumentation only. No bytecode or PSO descriptor changes.
     "LARP_OPT70_PSO",
@@ -640,6 +643,9 @@ fn blob_env(vars: impl Iterator<Item = (OsString, OsString)>) -> Vec<(Vec<u8>, V
 /// Play and Diagnose differ in bit 0 of Opt47 (Opt41 timeline). Preserve all
 /// other bits, including replacement selection. Unknown values pass through.
 fn profile_env(vars: impl Iterator<Item = (OsString, OsString)>) -> Vec<(Vec<u8>, Vec<u8>)> {
+    // Explicit off selects the unmodified Opt70 shader set. Any other
+    // request, including unknown values, remains in the identity.
+    let vars = vars.filter(|(key, value)| !(key == "LARP_OPT72" && value == "0"));
     blob_env(vars.map(|(key, value)| {
         let canonical = match (key.to_str(), value.to_str()) {
             (Some("LARP_OPT47_MASK"), Some(s)) => s.parse::<u8>().ok()
@@ -657,6 +663,18 @@ fn profile_env(vars: impl Iterator<Item = (OsString, OsString)>) -> Vec<(Vec<u8>
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn opt73_only_disabled_shader_mode_can_reuse_the_baseline_manifest() {
+        let env = |name: &str, value: &str| profile_env(std::iter::once((name.into(), value.into())));
+        for key in ["LARP_OPT71", "LARP_OPT73"] {
+            assert_eq!(env(key, "0"), env(key, "1"));
+        }
+        assert!(env("LARP_OPT72", "0").is_empty());
+        for value in ["1", "invalid"] {
+            assert!(!env("LARP_OPT72", value).is_empty());
+        }
+    }
 
     #[test]
     fn opt65_capture_and_play_share_only_the_timing_profile() {

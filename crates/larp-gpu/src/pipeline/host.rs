@@ -385,6 +385,8 @@ const QUADS: i32 = 32;
 /// One stage of a host pipeline and where its bindings go.
 pub(crate) struct Stage {
     pub(crate) shader: Arc<Shader>,
+    /// The measured phase 36 single-table compute layout. No PSO or cache identity change.
+    pub(crate) compact73: bool,
     /// The root parameter of its user data, and its size in dwords.
     pub(crate) user_data: Option<(u32, u32)>,
     /// Root parameters of its root views: (title root parameter, ours).
@@ -736,6 +738,7 @@ impl HostPipeline {
             let t = &translated.host;
             let mut stage = Stage {
                 shader: shader.clone(),
+                compact73: false,
                 user_data: user_data[k],
                 root_cbvs: Vec::new(),
                 root_srvs: Vec::new(),
@@ -846,6 +849,12 @@ impl HostPipeline {
                     ShaderVisibility: visibility,
                 });
             }
+            stage.compact73 = is_amd && compute.is_some()
+                && stage.user_data == Some((0, 8))
+                && stage.root_cbvs.is_empty()
+                && stage.root_uavs.is_empty()
+                && stage.root_srvs.as_slice() == [(larp_shader::emit::SLOT_TABLES, 1)]
+                && crate::draw::opt73::matches(&shader.hash, &t.user_data);
             bound.push(stage);
         }
         if is_amd {

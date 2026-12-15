@@ -1,9 +1,10 @@
-# Shared launcher for the standalone Opt56, Opt60, Opt67, Opt69 and Opt70 packages. Scoring never starts timestamp capture.
+# Shared launcher for the standalone Opt56, Opt60, Opt67, Opt69, Opt70 and Opt73 packages. Scoring never starts timestamp capture.
 param(
     [switch]$CheckOnly, [switch]$Intro, [switch]$Diagnose, [switch]$Rgp,
     [switch]$Opt60Baseline, [switch]$WarmOnly, [switch]$NoReadback, [switch]$Retain,
     [switch]$NoPrepare, [switch]$BaselineHints, [switch]$LegacySampling, [switch]$MirrorLookup,
     [switch]$FreezeHints, [switch]$ThawHints, [switch]$FrozenTrial,
+    [switch]$Opt70Baseline, [switch]$NoProbe71, [switch]$Shader72, [switch]$NoBindings73,
     [switch]$Opt69Baseline, [switch]$NoPso70, [switch]$NoTexture70, [switch]$NoProbe70,
     [ValidateSet('Timeline','Counters','Instructions')][string]$AmdProfile,
     [switch]$Opt67Baseline, [ValidateSet('High','Low','Off')][string]$Band='High',
@@ -13,7 +14,7 @@ $ErrorActionPreference = 'Stop'
 if (![Environment]::Is64BitProcess) { throw 'Start in 64-bit Windows PowerShell.' }
 if (($CheckOnly -and $WarmOnly) -or ($Rgp -and ($Diagnose -or $WarmOnly))) { throw 'Choose only one check, warmup or capture mode.' }
 if (($NoReadback -and !$Diagnose) -or ($Retain -and ($Rgp -or $WarmOnly)) -or
-    ($Diagnose -and $WarmOnly -and [IO.Path]::GetFileName($PSCommandPath) -notin 'Launch-Opt67.ps1','Launch-Opt69.ps1','Launch-Opt70.ps1')) {
+    ($Diagnose -and $WarmOnly -and [IO.Path]::GetFileName($PSCommandPath) -notin 'Launch-Opt67.ps1','Launch-Opt69.ps1','Launch-Opt70.ps1','Launch-Opt73.ps1')) {
     throw 'NoReadback requires Diagnose. Check profile and warmup compatibility.'
 }
 $Case = if ($Retain) { 'Retain' } else { 'Default' }
@@ -30,11 +31,23 @@ $cache = Join-Path $here 'cache'
 $logs = Join-Path $here 'logs'
 $checks = Join-Path $here 'checks'
 $shaders = Join-Path $bin 'shader-replace'
-$edition70 = [IO.Path]::GetFileName($PSCommandPath) -eq 'Launch-Opt70.ps1'
+$edition73 = [IO.Path]::GetFileName($PSCommandPath) -eq 'Launch-Opt73.ps1'
+$edition70 = $edition73 -or [IO.Path]::GetFileName($PSCommandPath) -eq 'Launch-Opt70.ps1'
 $edition69 = $edition70 -or [IO.Path]::GetFileName($PSCommandPath) -eq 'Launch-Opt69.ps1'
 $edition67 = $edition69 -or [IO.Path]::GetFileName($PSCommandPath) -eq 'Launch-Opt67.ps1'
 $edition60 = $edition67 -or [IO.Path]::GetFileName($PSCommandPath) -eq 'Launch-Opt60.ps1'
-$edition = if ($edition70) { 'Opt70' } elseif ($edition69) { 'Opt69' } elseif ($edition67) { 'Opt67' } elseif ($edition60) { 'Opt60' } else { 'Opt56' }
+$edition = if ($edition73) { 'Opt73' } elseif ($edition70) { 'Opt70' } elseif ($edition69) { 'Opt69' } elseif ($edition67) { 'Opt67' } elseif ($edition60) { 'Opt60' } else { 'Opt56' }
+if (!$edition73 -and ($Opt70Baseline -or $NoProbe71 -or $Shader72 -or $NoBindings73)) {
+    throw 'These controls require Opt73.'
+}
+if ($edition73) {
+    if ($Opt69Baseline) { throw 'The Opt73 control is -Opt70Baseline.' }
+    if ($Opt70Baseline -and ($NoProbe71 -or $Shader72 -or $NoBindings73 -or $NoPso70 -or
+        $NoTexture70 -or $NoProbe70 -or $AmdProfile -or $Experiment -or $NoPrepare -or $MirrorLookup -or
+        $LegacySampling -or $Retain -or $BaselineHints)) {
+        throw 'Use -Opt70Baseline without additional overrides.'
+    }
+}
 if (!$edition70 -and ($Opt69Baseline -or $NoPso70 -or $NoTexture70 -or $NoProbe70 -or $AmdProfile)) {
     throw 'These controls require Opt70.'
 }
@@ -86,6 +99,10 @@ if ($Opt60Baseline -and !$edition67) {throw 'Opt60Baseline requires Opt67.'}
 if (!$edition60 -and ($NoPrepare -or $BaselineHints -or $LegacySampling -or $MirrorLookup)) { throw 'Opt60 switches require Opt60.' }
 $mode = $edition
 if ($Experiment) { $mode += "-Experiment-$Experiment" }
+if ($Opt70Baseline) { $mode += '-Baseline70' }
+if ($NoProbe71) { $mode += '-NoProbe71' }
+if ($Shader72) { $mode += '-Shader72' }
+if ($NoBindings73) { $mode += '-NoBindings73' }
 if ($Opt69Baseline) { $mode += '-Baseline69' }
 if ($AmdProfile) { $mode += "-AMD-$AmdProfile-$Band" }
 if ($NoPso70) { $mode += '-NoPso70' }
@@ -127,7 +144,9 @@ if (@($seen.Keys | Where-Object { $_.StartsWith((Join-Path $shaders 'opt47\'),[S
 foreach ($hash in '117143a278e9a631','b22a16a178976e1b') {
     if (!$seen.ContainsKey((Join-Path $shaders "opt55\$hash.compute.dxil"))) { throw "Missing Opt55 variant: $hash" }
 }
-if ($seen.Count -ne 328) { throw 'Incomplete Opt56 runtime manifest.' }
+$hasShader72 = $edition73 -and $seen.ContainsKey((Join-Path $shaders 'opt72\919bafe017d59512.compute.dxil'))
+if ($seen.Count -ne (328 + [int]$hasShader72)) { throw "Incomplete $edition runtime manifest." }
+if ($Shader72 -and !$hasShader72) { throw 'No verified local candidate for -Shader72. Keep the original shader.' }
 foreach ($file in 'larp-base.exe', 'D3D12\D3D12Core.dll', 'msvcp140.dll', 'vcruntime140.dll', 'vcruntime140_1.dll') {
     if (!$seen.ContainsKey((Join-Path $bin $file))) { throw "Missing $edition manifest entry: $file" }
 }
@@ -208,6 +227,7 @@ if ($edition60) { $keys += @('learnpso','mip59','sample60','mirror59') }
 $capacity = $null
 $features67 = [ordered]@{drain61='DRAIN';gaps62='GAPS';prepare63='PREPARE';phases64='PHASES';pso65='PSO';late66='LATE';recheck67='RECHECK'}
 if ($edition67) { $keys += @($features67.Keys) }
+if ($edition73) { $keys += @('probe71','bindings73') }
 if ($edition70) { $keys += @('pso70','texture70','probe70') }
 if ($edition69) { $keys += @('rgp68','gpu69') }
 foreach ($entry in Get-Content -LiteralPath (Join-Path $here "$edition.ini")) {
@@ -270,13 +290,20 @@ if ($edition70) {
     $profile70 = if ($AmdProfile) { $AmdProfile } else { 'Off' }
     Write-Host "Opt70 PSO=$env:LARP_OPT70_PSO / texture=$env:LARP_OPT70_TEXTURE / probe=$env:LARP_OPT70_PROBE / AMD=$profile70"
 }
+if ($edition73) {
+    $env:LARP_OPT71 = [string][int](!$Opt70Baseline -and !$NoProbe71 -and !$AmdProfile -and
+        $switches.probe71 -eq '1' -and $env:LARP_OPT69_GPU -eq '1')
+    $env:LARP_OPT72 = [string][int]$Shader72.IsPresent
+    $env:LARP_OPT73 = [string][int](!$Opt70Baseline -and !$NoBindings73 -and $switches.bindings73 -eq '1')
+    Write-Host "Opt73 requested probe71=$env:LARP_OPT71 shader72=$env:LARP_OPT72 bindings73=$env:LARP_OPT73"
+}
 function Update-LarpPriorityList([switch]$InspectOnly) {
     if ($FrozenTrial) {
         $null = Read-Trial67Freeze $here
         return
     }
     if ($edition60) {
-        & (Join-Path $checks 'Update-Opt60Hints.ps1') -HomeDir $here -Opt67:$edition67 -Opt69:$edition69 -Opt70:$edition70 -InspectOnly:$InspectOnly -Baseline:($switches.learnpso -eq '0')
+        & (Join-Path $checks 'Update-Opt60Hints.ps1') -HomeDir $here -Opt67:$edition67 -Opt69:$edition69 -Opt70:$edition70 -Opt73:$edition73 -InspectOnly:$InspectOnly -Baseline:($switches.learnpso -eq '0')
     } else {
         & (Join-Path $checks 'Update-Opt56Hints.ps1') -HomeDir $here -InspectOnly:$InspectOnly
     }
@@ -395,6 +422,11 @@ if ($Retain) { Write-Warning 'Opt59 is an experimental reference-retention chang
 if ($Diagnose) { Write-Host 'Adaptive GPU capture enabled. Diagnostic results are not scored.' }
 else { Write-Host 'Light frame, resource and Windows counters. No automatic GPU timestamps.' }
 if ($CheckOnly) {
+    if ($edition73) {
+        foreach ($tool in 'report71_dispatch.py','report73.py') {
+            if (!(Test-Path -LiteralPath (Join-Path $checks $tool) -PathType Leaf)) { throw "Missing $tool" }
+        }
+    }
     if ($edition70) {
         foreach ($tool in 'report70.py','hints70.py') {
             if (!(Test-Path -LiteralPath (Join-Path $checks $tool) -PathType Leaf)) { throw "Missing $tool" }
@@ -510,6 +542,12 @@ try {
         $runFields = @($runFields | Where-Object { $_ -ne 'edition=69' }) + @(
             'edition=70',"pso70=$env:LARP_OPT70_PSO","texture70=$env:LARP_OPT70_TEXTURE",
             "probe70=$env:LARP_OPT70_PROBE","baseline70=$([int]$Opt69Baseline.IsPresent)","amd70=$profile70"
+        )
+    }
+    if ($edition73) {
+        $runFields = @($runFields | Where-Object { $_ -ne 'edition=70' }) + @(
+            'edition=73',"probe71=$env:LARP_OPT71","shader72=$env:LARP_OPT72",
+            "bindings73=$env:LARP_OPT73","baseline73=$([int]$Opt70Baseline.IsPresent)"
         )
     }
     $runFields | Set-Content -LiteralPath (Join-Path $logs "$stem.run.txt") -Encoding Ascii

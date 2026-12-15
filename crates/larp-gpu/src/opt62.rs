@@ -25,6 +25,7 @@ struct Trace {
     waits: Vec<Span>,
     pipeline: Vec<Pipeline>,
     idle: Vec<Span>,
+    credit: Vec<Credit>,
 }
 #[derive(Clone, Copy)]
 struct Call {
@@ -43,6 +44,7 @@ static TRACE: [Mutex<Trace>; LANES] = [const {
         waits: Vec::new(),
         pipeline: Vec::new(),
         idle: Vec::new(),
+        credit: Vec::new(),
     })
 }; LANES];
 static LOST: AtomicU64 = AtomicU64::new(0);
@@ -103,6 +105,7 @@ impl Tail {
             waits: carry(&rows.waits, edge, |v| v.1, &mut floor),
             pipeline: carry(&rows.pipeline, edge, |p| p.span.1, &mut floor),
             idle: carry(&rows.idle, edge, |v| v.1, &mut floor),
+            credit: carry(&rows.credit, edge, |v| v.span.1, &mut floor),
         };
         Self { floor, rows }
     }
@@ -238,6 +241,35 @@ pub(crate) fn observed_idle(us: u64) {
         push(|t| &mut t.idle, (end.saturating_sub(us), end));
     }
 }
+
+// Reuse the same calibrated common horizon and open-scope accounting as
+// Opt62. Fields overlap (e.g. post_observation is a subset of both reasons).
+#[derive(Clone, Copy)]
+struct Credit {
+    span: Span,
+    results: bool,
+    observed: Option<u64>,
+}
+
+pub(crate) fn credit(start: u64, end: u64, results: bool, observed: Option<u64>) {
+    if start < end && sampling() {
+        push(|t| &mut t.credit, Credit { span: (start, end), results, observed });
+    }
+}
+
+fn credit_overlap(rows: &[Credit], holes: &[Span]) -> [u64; 5] {
+    let covered = |f: fn(&Credit) -> Option<Span>| {
+        intersect(holes, &merge(rows.iter().filter_map(f).collect()))
+    };
+    [
+        covered(|c| Some(c.span)),
+        covered(|c| (!c.results).then_some(c.span)),
+        covered(|c| c.results.then_some(c.span)),
+        covered(|c| c.observed.map(|at| (c.span.0.max(at), c.span.1))),
+        covered(|c| c.observed.is_none().then_some(c.span)),
+    ]
+}
+
 fn merge(mut v: Vec<Span>) -> Vec<Span> {
     v.retain(|&(a, b)| a < b);
     v.sort_unstable();
@@ -348,6 +380,7 @@ pub(crate) fn aligned(
         rows.calls.extend(part.calls);
         rows.waits.extend(part.waits);
         rows.idle.extend(part.idle);
+        rows.credit.extend(part.credit);
     }
     let lost = LOST.swap(0, Relaxed);
     // An event dropped at this cut may overlap the next horizon too.
@@ -370,7 +403,7 @@ pub(crate) fn aligned(
         );
         return;
     };
-    let Trace { calls, pipeline, waits, idle } = rows;
+    let Trace { calls, pipeline, waits, idle, credit } = rows;
     // Retained history alone must not turn an otherwise empty sample
     // into a complete one. Fresh CPU submission work can precede the GPU.
     let observed_calls = calls[carried_calls..].iter().filter(|c| c.end > floor && c.enter <= cut).count()
@@ -418,6 +451,13 @@ pub(crate) fn aligned(
     );
     let overlap = |v: &[Span]| intersect(&spaces, v);
     let missing = sum(&spaces);
+    if crate::opt56::probe71() {
+        let [union_us, quota_us, results_us, after_observe_us, unknown_us] = credit_overlap(&credit, &spaces);
+        tracing::info!(
+            "Opt71 overlap window={window} cpu_complete={cpu} uncovered_us={missing} union_us={union_us} \
+             quota_us={quota_us} results_us={results_us} after_observe_us={after_observe_us} unknown_us={unknown_us}"
+        );
+    }
     let unobserved = missing - overlap(&captured);
     let make_us = overlap(&pso_make);
     let wait_us = overlap(&pso_wait);
@@ -519,6 +559,15 @@ mod tests {
         assert_eq!(intersect(&[(100, 200)], &tasks), 40);
     }
     #[test]
+    fn opt71_calibrated_gap_intersections_clip_and_merge_concurrent_waits() {
+        let c = [
+            Credit { span: (5, 50), results: false, observed: Some(25) },
+            Credit { span: (35, 70), results: true, observed: None },
+        ];
+        assert_eq!(credit_overlap(&c, &[(10, 30), (40, 60)]), [40, 30, 20, 15, 20]);
+    }
+
+    #[test]
     fn opt62_keeps_cpu_suffix_for_the_next_gpu_window() {
         let edge = 500_000;
         let rows = Trace {
@@ -528,6 +577,7 @@ mod tests {
             }],
             waits: vec![(10, 12), (edge - 10, edge + 25), (edge + 50, edge + 70)],
             idle: vec![(edge - 2, edge + 4)],
+            credit: vec![Credit { span: (edge - 5, edge + 30), results: false, observed: Some(edge + 8) }],
             pipeline: vec![Pipeline {
                 span: (edge - 3, edge + 7), thread: 4, frame: 19, key: 42, making: false,
             }],
@@ -536,6 +586,7 @@ mod tests {
         assert_eq!(next.floor, 12);
         assert_eq!(next.rows.calls[0].marks.id, 17);
         assert_eq!(next.rows.pipeline[0].key, 42);
+        assert_eq!(credit_overlap(&next.rows.credit, &[(edge, edge + 20)]), [20, 20, 0, 12, 0]);
         assert_eq!(intersect(&[(edge, edge + 60)], &next.rows.idle), 4);
         assert_eq!(intersect(&[(edge - 50, edge)], &rows.waits), 10);
         assert_eq!(intersect(&[(edge, edge + 60)], &next.rows.waits), 35);

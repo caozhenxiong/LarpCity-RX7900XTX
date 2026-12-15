@@ -1,11 +1,12 @@
 # Install the tracked support files next to an existing standalone build.
 # The Opt40/47 wire formats remain valid. No writes to old packages.
-param([Parameter(Mandatory=$true)][string]$Package, [switch]$Opt60, [switch]$Opt67, [switch]$Opt69, [switch]$Opt70)
+param([Parameter(Mandatory=$true)][string]$Package, [switch]$Opt60, [switch]$Opt67, [switch]$Opt69, [switch]$Opt70, [switch]$Opt73)
 $ErrorActionPreference = 'Stop'
+if ($Opt73) { $Opt70=$true }
 if ($Opt70) { $Opt69=$true }
 if ($Opt69) { $Opt67=$true }
 if ($Opt67) { $Opt60=$true }
-$edition = if ($Opt70) { 'Opt70' } elseif ($Opt69) { 'Opt69' } elseif ($Opt67) { 'Opt67' } elseif ($Opt60) { 'Opt60' } else { 'Opt56' }
+$edition = if ($Opt73) { 'Opt73' } elseif ($Opt70) { 'Opt70' } elseif ($Opt69) { 'Opt69' } elseif ($Opt67) { 'Opt67' } elseif ($Opt60) { 'Opt60' } else { 'Opt56' }
 $dest = Get-Item -LiteralPath $Package
 if (!$dest.PSIsContainer -or $dest.Name -ne "LarpCity-RX7900XTX-$edition" -or ($dest.Attributes -band [IO.FileAttributes]::ReparsePoint)) { throw "Expected the independent $edition folder." }
 $checks = Get-Item -LiteralPath (Join-Path $dest.FullName 'checks')
@@ -32,9 +33,18 @@ $compare = $compare.Replace('47',$edition.Substring(3)).Replace('|30|40))$', '|3
 [IO.File]::WriteAllText((Join-Path $checks.FullName 'Compare-Opt56.ps1'), $compare, $utf8)
 $editionDir = Join-Path $base $edition
 $legacy69 = Join-Path $base 'opt69'
+if ($Opt73) {
+    foreach ($file in 'report71_dispatch.py','report73.py') {
+        Copy-Item -LiteralPath (Join-Path $editionDir $file) -Destination $checks.FullName -Force
+    }
+    $seed = Join-Path $checks.FullName 'reference-Opt70.log'
+    if (!(Test-Path -LiteralPath $seed)) {
+        Copy-Item -LiteralPath (Join-Path $dest.Parent.FullName 'LarpCity-RX7900XTX-Opt70\logs\play-Opt70-Diagnose.log') -Destination $seed
+    }
+}
 if ($Opt70) {
     foreach ($file in 'report70.py','hints70.py') {
-        Copy-Item -LiteralPath (Join-Path $editionDir $file) -Destination $checks.FullName -Force
+        Copy-Item -LiteralPath (Join-Path $base "opt70\$file") -Destination $checks.FullName -Force
     }
     $seed = Join-Path $checks.FullName 'reference-Opt69.log'
     if (!(Test-Path -LiteralPath $seed)) {
@@ -89,6 +99,11 @@ foreach ($file in 'Launch-Opt56.ps1','Play-Opt56.cmd','Diagnose-Opt56.cmd','Reco
         $lines = @($lines | ForEach-Object { $_.Replace('Launch-Opt56.ps1',"Launch-$edition.ps1").Replace(' - Opt56 - '," - $edition - ") })
     }
     [IO.File]::WriteAllLines((Join-Path $dest.FullName $target), $lines, $encoding)
+    if ($Opt73 -and $file -eq 'Diagnose-Opt56.cmd') {
+        $experiment = @($lines | ForEach-Object { $_.Replace(' -Diagnose %*', ' -Diagnose -Shader72 %*') })
+        if (!($experiment -match ' -Diagnose -Shader72 ')) { throw 'Missing experiment arguments.' }
+        [IO.File]::WriteAllLines((Join-Path $dest.FullName 'Diagnose-Opt73-Shader72.cmd'), $experiment, $encoding)
+    }
 }
 $iniName = $edition.ToLowerInvariant() + '.ini'
 if (!(Test-Path -LiteralPath (Join-Path $dest.FullName $iniName))) {
@@ -105,6 +120,16 @@ if ($Opt69) {
     }
     Copy-Item -LiteralPath (Join-Path $legacy69 'compare_outputs.py') -Destination $checks.FullName -Force
     $content = [IO.File]::ReadAllText($readme).Replace('(isa/README.md)', '(checks/isa/README.md)')
+    if ($Opt73) {
+        # Keep Opt69's ISA baseline and the separate compiler experiment.
+        $isa72 = Join-Path $checks.FullName 'isa72'
+        if (!(Test-Path -LiteralPath $isa72)) { New-Item -ItemType Directory -Path $isa72 | Out-Null }
+        if ((Get-Item -LiteralPath $isa72).Attributes -band [IO.FileAttributes]::ReparsePoint) { throw 'Invalid ISA72 folder.' }
+        foreach ($file in 'README.md','audit.csv','opt72.rs','proof.py','gpu.cpp') {
+            Copy-Item -LiteralPath (Join-Path $editionDir "isa\$file") -Destination $isa72 -Force
+        }
+        $content = $content.Replace('(checks/isa/README.md)', '(checks/isa72/README.md)')
+    }
     [IO.File]::WriteAllText($readmeOut, $content, $utf8)
 } else {
     Copy-Item -LiteralPath $readme -Destination $readmeOut -Force

@@ -10,6 +10,7 @@
 
 mod opt26;
 mod opt55;
+pub(crate) mod opt73;
 pub(crate) use opt55::report_opt55;
 
 use std::sync::Mutex;
@@ -3904,6 +3905,16 @@ impl State {
         CAST_USE.with_borrow_mut(CastUse::clear);
         #[cfg(feature = "diagnostics")]
         self.watch_picks(p, compute);
+        let probe71 = (compute && p.stages.first().is_some_and(|s| s.compact73)
+            && crate::cardzones::opt71::active()).then(|| {
+            let heaps = self.host_heaps != self.heaps;
+            crate::cardzones::opt71::Binding {
+                pso: self.host_pipeline != p.pso.as_raw() as usize,
+                heaps,
+                root: heaps || self.host_roots[1] != p.root.as_raw() as usize,
+                ..Default::default()
+            }
+        });
         // Heaps first: a root signature with directly indexed heaps must be
         // set after them.
         if self.host_heaps != self.heaps {
@@ -4022,6 +4033,25 @@ impl State {
             } else {
                 None
             };
+            // Opt73 keeps the regular table refresh, alias, ownership and
+            // resource lifetime path. Only pack a verified single table after
+            // this specific bind produced its offset and backing view.
+            if compute && stage.compact73
+                && let ([(0, offset)], Some(view)) = (made.as_slice(), list_view)
+            {
+                let enabled = crate::opt56::bindings73();
+                if let Some(observed) = probe71 {
+                    let b = self.sent.binding71(observed, *offset, view.ptr, enabled);
+                    crate::cardzones::issued(list, self.host_pipeline, crate::cardzones::Call::Bind71(b));
+                }
+                if enabled {
+                    // SAFETY: pipeline construction validated both parameters.
+                    // The current list holds this scratch chunk and descriptor.
+                    unsafe { self.sent.compact73(list, *offset, view.ptr) };
+                    self.scratch.made = made;
+                    continue;
+                }
+            }
             if let Some((param, dwords)) = stage.user_data {
                 let mut values = std::mem::take(&mut self.scratch.values);
                 values.clear();

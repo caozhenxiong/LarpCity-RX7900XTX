@@ -27,6 +27,7 @@ pub(in crate::cardzones) fn stage_key(name: &str) -> Option<(&'static str, &str)
 }
 
 pub(crate) enum Call {
+    Bind71(crate::cardzones::opt71::Binding),
     Draw,
     Dispatch([u32; 3]),
     Mesh([u32; 3]),
@@ -35,6 +36,7 @@ pub(crate) enum Call {
 
 #[derive(Default)]
 pub(in crate::cardzones) struct Calls {
+    pub(in crate::cardzones) probe71: Option<Box<crate::cardzones::opt71::Detail>>,
     pso: usize,
     draws: u32,
     dispatches: u32,
@@ -46,21 +48,32 @@ pub(in crate::cardzones) struct Calls {
 
 impl Calls {
     pub(in crate::cardzones) fn note(&mut self, pso: usize, call: Call) {
-        self.pso = pso;
         let dims = match call {
+            Call::Bind71(binding) => {
+                // A setup marker that never issued work must retain pso=0.
+                self.probe71.get_or_insert_with(Box::default).bind(binding);
+                return;
+            }
             Call::Draw => {
+                self.pso = pso;
                 self.draws += 1;
                 return;
             }
             Call::Indirect => {
+                self.pso = pso;
                 self.indirect += 1;
                 return;
             }
             Call::Dispatch(shape) => {
+                self.pso = pso;
                 self.dispatches += 1;
+                if let Some(probe) = &mut self.probe71 {
+                    probe.dispatch(shape);
+                }
                 shape
             }
             Call::Mesh(shape) => {
+                self.pso = pso;
                 self.mesh += 1;
                 shape
             }
@@ -80,6 +93,7 @@ impl Calls {
 
 #[derive(Default)]
 pub(super) struct Time {
+    probe71: Option<Box<crate::cardzones::opt71::Detail>>,
     pub(super) ticks: u64,
     pub(super) stretches: u64,
     pub(super) draws: u64,
@@ -92,6 +106,9 @@ pub(super) struct Time {
 
 impl Time {
     pub(super) fn add(&mut self, ticks: u64, c: &Calls) {
+        if let Some(probe) = &c.probe71 {
+            self.probe71.get_or_insert_with(Box::default).merge(probe);
+        }
         self.ticks += ticks;
         self.stretches += 1;
         self.draws += u64::from(c.draws);

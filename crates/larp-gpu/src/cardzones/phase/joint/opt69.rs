@@ -35,7 +35,8 @@ impl Default for Coverage {
 }
 
 fn focus(id: usize, name: &str) -> bool {
-    id == 67
+    (id == 36 && crate::opt56::probe71())
+        || id == 67
         || matches!(
             name,
             "lighting" | "scene_water" | "water_surface" | "scene_post_effects"
@@ -158,6 +159,15 @@ fn program_lines(
             time.stretches,
             time.shape_label(),
         );
+        if key.phase == 36
+            && let Some(probe) = &time.probe71
+        {
+            let _ = write!(
+                lines,
+                "\n  Opt71 dispatch {head} pso={pso} shader={:016x} direct={} groups={} {probe}",
+                key.hash, time.dispatches, time.groups,
+            );
+        }
     }
     lines
 }
@@ -212,6 +222,34 @@ mod tests {
         );
         assert_eq!(tables[15].unattributed.ticks, 19);
         assert_eq!(tables[15].overflow.count + tables[15].unparsed.count, 0);
+    }
+
+    #[test]
+    fn opt71_phase36_joins_landed_pso_without_exposing_address_or_counting_untaken_calls() {
+        let mut j = Joint::default();
+        let mut c = Calls::default();
+        let bind = crate::cardzones::opt71::Binding { planned: true, ..Default::default() };
+        c.note(91083, Call::Bind71(bind));
+        assert_eq!(c.pso, 0);
+        c.note(91083, Call::Dispatch([3, 2, 1]));
+        c.note(91083, Call::Dispatch([2, 0, 1]));
+        c.note(91083, Call::Indirect);
+        for _ in 0..2 {
+            j.add(36, "compute f8425d3c03df62a0", 8, &c);
+        }
+        let rows = j.rows.into_iter().collect::<Vec<_>>();
+        let block = program_lines(
+            &rows.iter().collect::<Vec<_>>(),
+            "window=3 queue=0 phase=36 name=unnamed",
+            1.0,
+            &mut HashMap::new(),
+        );
+        assert_eq!(block.lines().count(), 2);
+        assert!(block.contains("direct=4 direct_groups=12 indirect=2"));
+        assert!(block.contains("Opt71 dispatch window=3 queue=0 phase=36 name=unnamed pso=1"));
+        assert!(block.contains("direct=4 groups=12 zero=2 g1=0 g2_8=2"));
+        assert!(block.contains("planned73=2"));
+        assert!(!block.contains("91083"));
     }
 
     #[test]

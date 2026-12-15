@@ -1145,6 +1145,9 @@ extern "system" fn barrier(this: This, count: u32, barriers: *const Barrier) -> 
             crate::copystat::add(crate::copystat::C::WaitsForBuffers, 1);
         }
         if !host.is_empty() {
+            crate::cardzones::opt71::barriers(list, host.len(), false, || {
+                host.iter().filter(|b| b.kind == UAV_BARRIER.kind).count()
+            });
             list.noted_barrier();
             #[cfg(feature = "diagnostics")]
             crate::barriers::other_barrier(list);

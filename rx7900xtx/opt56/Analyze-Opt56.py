@@ -298,7 +298,8 @@ def main(stem):
     for event, code in {"policy":56, "partial":56, "texture":56, "summary":57, "timeline":57, "context":57,
                         "indirect":58, "dispatch":58, "prepare":59, "mirror":59, "sampling":60}.items():
         save(stem, f"{event}{code}", ev[event], run)
-    opt70 = meta.get("edition") == "70"
+    opt73 = meta.get("edition") == "73"
+    opt70 = opt73 or meta.get("edition") == "70"
     opt69 = opt70 or meta.get("edition") == "69"
     opt67 = opt69 or meta.get("edition") == "67"
     opt60 = opt67 or meta.get("edition") == "60"
@@ -315,6 +316,9 @@ def main(stem):
             if opt70:
                 import report70
                 report70.collect(stem, meta, tables, data69, ev["texture"], save)
+                if opt73:
+                    import report73
+                    report73.collect(stem, meta, tables, data69, save)
     if meta.get("diagnose") != "1":
         return
     windows = collect(stem, ev)
@@ -331,7 +335,7 @@ def main(stem):
     linked = correlate(ev)
     save(stem, "links57", linked, run)
     # Recovered traces and legacy Opt55 captures are useful but never scored.
-    version = "Opt70" if opt70 else "Opt69" if opt69 else "Opt67" if opt67 else "Opt60" if opt60 else "Opt56"
+    version = "Opt73" if opt73 else "Opt70" if opt70 else "Opt69" if opt69 else "Opt67" if opt67 else "Opt60" if opt60 else "Opt56"
     lines = [f"# {version} 持续低帧诊断", "", "仅用于定位。正式性能以无详细采样的配对游玩为准。", ""]
     if len(ev["policy"]) != 1 or ev["policy"][0].get("diagnose") != "1":
         lines.append("缺少 Opt56 运行时策略记录。旧日志不能补算缺失的子阶段和派发参数。")
@@ -354,6 +358,8 @@ def main(stem):
         lines.insert(1, "\n[Opt68–69 硬件与程序诊断](%s.opt69.md)\n" % Path(stem).name)
     if opt70:
         lines.insert(1, "\n[Opt70 预建、提交与队列对照](%s.opt70.md)\n" % Path(stem).name)
+    if opt73:
+        lines.insert(1, "\n[Opt71–73 派发、回收和独立实验](%s.opt73.md)\n" % Path(stem).name)
     Path(f"{stem}.diagnosis.md").write_text("\n".join(lines), encoding="utf-8")
     print(f"{version} diagnostics: {len(windows)} windows, {len(ev['dispatch'])} argument rows. {stem}.diagnosis.md")
 

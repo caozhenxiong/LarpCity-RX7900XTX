@@ -167,6 +167,64 @@ class Scorer(unittest.TestCase):
                     data += "Opt70 pso policy exact=21 retries_per_key=1 events_per_kind=512\n"
             log.write_text(data)
 
+    def frozen73(self, shader=False, distinct=True):
+        self.frozen(opt70=True)
+        for i, base in enumerate(self.stems):
+            b = int(i in (1, 2))
+            g, s = int(b and not shader), int(b and shader)
+            info, log, warm = (Path(str(base) + k) for k in (".run.txt", ".log", ".warm67.log"))
+            meta = info.read_text().replace("edition=70", "edition=73").replace(
+                "pso70=0", "pso70=1").replace("texture70=0", "texture70=1").replace("baseline70=1", "baseline70=0")
+            data = log.read_text().replace("LARP_OPT70_PSO=0", "LARP_OPT70_PSO=1").replace(
+                "LARP_OPT70_TEXTURE=0", "LARP_OPT70_TEXTURE=1").replace(
+                "launch LARP_", f"launch LARP_OPT71=0 LARP_OPT72={s} LARP_OPT73={g} LARP_")
+            data += f"\nOpt73 policy probe71=0 shader72={s} bindings73={g}\n"
+            if s:
+                data += "Opt72 validated=1 expected=1\nOpt72 active hash=919bafe017d59512 metadata=preserved\n"
+                if distinct:
+                    previous = hashlib.sha256(warm.read_bytes()).hexdigest()
+                    warm.write_text(warm.read_text().replace("id=00abcd", "id=72abcd"))
+                    meta = meta.replace(previous, hashlib.sha256(warm.read_bytes()).hexdigest())
+                    data = data.replace("id=00abcd", "id=72abcd")
+            info.write_text(meta + f"probe71=0\nshader72={s}\nbindings73={g}\nbaseline73={1-b}\n")
+            log.write_text(data)
+
+    def test_opt73_separates_bindings_and_shader_trials(self):
+        for shader, trial, wrong in [(True, "shader72", "bindings73"), (False, "bindings73", "shader72")]:
+            self.frozen73(shader)
+            result = {(g, k): vs for g, k, *vs in compare(self.stems, trial=trial)}
+            self.assertEqual(result["qualified_low", "windows"][:4], [3] * 4)
+            for mode in (wrong, "opt70", "mip", "bundle"):
+                with self.subTest(trial=trial, mode=mode), self.assertRaises(ValueError):
+                    compare(self.stems, trial=mode)
+        self.assertTrue(compare(self.stems, trial="opt73"))
+        self.frozen73(True, distinct=False)
+        with self.assertRaisesRegex(ValueError, "warm identities"):
+            compare(self.stems, trial="shader72")
+
+    def test_opt73_rejects_mixed_flags_or_inactive_candidate(self):
+        for shader, leg, ext, key, value in (
+                (False, 0, "run.txt", "baseline73=1", "baseline73=0"),
+                (False, 2, "run.txt", "bindings73=1", "bindings73=0"),
+                (False, 1, "log", "LARP_OPT73=1", "LARP_OPT73=0"),
+                (False, 2, "log", "bindings73=1", "bindings73=0"),
+                (False, 0, "log", "LARP_OPT71=0", "LARP_OPT71=1"),
+                (False, 0, "log", "LARP_OPT70_PSO=1", "LARP_OPT70_PSO=0"),
+                (False, 3, "log", "Opt73 policy", "Opt71 relay\nOpt73 policy"),
+                (False, 1, "log", "Opt73 policy", "Opt72 validated=1\nOpt73 policy"),
+                (True, 2, "log", "validated=1", "validated=0"),
+                (True, 1, "log", "metadata=preserved", "metadata=missing"),
+                (True, 2, "log", "LARP_OPT72=1", "LARP_OPT72=0"),
+                (True, 1, "run.txt", "bindings73=0", "bindings73=1")):
+            with self.subTest(leg=leg, key=key):
+                self.frozen73(shader)
+                path = Path(str(self.stems[leg]) + "." + ext)
+                original = path.read_text()
+                self.assertIn(key, original)
+                path.write_text(original.replace(key, value))
+                with self.assertRaises(ValueError):
+                    compare(self.stems, trial="shader72" if shader else "bindings73")
+
     def test_opt70_requires_a_separate_frozen_pair(self):
         self.frozen()
         with self.assertRaisesRegex(ValueError, "edition=70"):

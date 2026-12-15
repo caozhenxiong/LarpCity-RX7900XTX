@@ -63,6 +63,19 @@ pub(crate) fn gpu69() -> bool {
         && crate::opt55::enabled(54)
 }
 
+// Cache requests only. The adapter gate may still be initializing.
+#[inline]
+pub(crate) fn probe71() -> bool {
+    static REQUEST: OnceLock<bool> = OnceLock::new();
+    *REQUEST.get_or_init(|| std::env::var("LARP_OPT71").as_deref() == Ok("1")) && diagnose()
+}
+
+#[inline]
+pub(crate) fn bindings73() -> bool {
+    static REQUEST: OnceLock<bool> = OnceLock::new();
+    *REQUEST.get_or_init(|| std::env::var("LARP_OPT73").as_deref() == Ok("1")) && crate::opt55::enabled(48)
+}
+
 fn retain_enabled() -> bool {
     mode().candidate() && mode().tracing() == crate::opt55::diagnose() && crate::opt55::enabled(48)
 }
@@ -109,6 +122,14 @@ pub(crate) fn report(report: u64) -> [u16; 3] {
         return [0; 3];
     }
     if LAST_REPORT.swap(report, Relaxed) == 0 {
+        if std::env::var_os("LARP_OPT73").is_some() {
+            tracing::info!(
+                "Opt73 policy probe71={} shader72={} bindings73={}",
+                u8::from(probe71()),
+                u8::from(std::env::var("LARP_OPT72").as_deref() == Ok("1")),
+                u8::from(bindings73())
+            );
+        }
         tracing::info!("Opt59 mirror report={report} enabled={}", u8::from(mirror_enabled()));
         tracing::info!(
             "Opt56 policy report={report} profile={:?} diagnose={} capture={} retain={}",
@@ -119,6 +140,9 @@ pub(crate) fn report(report: u64) -> [u16; 3] {
     crate::opt67::report(report);
     if !diagnose() {
         return [0; 3];
+    }
+    if probe71() {
+        crate::host::opt71::report(report);
     }
     texture56::report(report);
     crate::opt57::report(report);

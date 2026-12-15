@@ -11,6 +11,13 @@ type Pair = (&'static str, &'static str, &'static str);
 const PAIRS: &[Pair] = include!("opt38/pairs.rs");
 const HOT: &[Pair] = include!("opt38/pairs47.rs");
 const PROFILED: &[Pair] = include!("opt38/pairs55.rs");
+// Opt72 is opt-in. The isolated compiler and the checks on both serialized
+// programs are in rx7900xtx/opt73/isa. Never change a guest translation.
+const GATHER: &[Pair] = &[(
+    "919bafe017d59512",
+    "d62e550f32252606afd2ff5d44948065b5465cf2b83182c9c98c4a358902f4a4",
+    "7b2597ead04731e61e5038a86f79ec6f2f26e0265e9d30f7c63692580f5529d2",
+)];
 
 // Track both sides of an A/B even if no replacement was enabled or loaded.
 pub(crate) fn tracked_hashes() -> impl Iterator<Item = (&'static str, u8)> {
@@ -45,6 +52,11 @@ static OPT47: Catalog = Catalog {
 static OPT55: Catalog = Catalog {
     number: 55,
     pairs: PROFILED,
+    active: OnceLock::new(),
+};
+static OPT72: Catalog = Catalog {
+    number: 72,
+    pairs: GATHER,
     active: OnceLock::new(),
 };
 
@@ -117,12 +129,16 @@ pub(super) fn load(folder: &Path) {
     if crate::opt55::requested(55) {
         OPT55.load(folder);
     }
+    if std::env::var("LARP_OPT72").as_deref() == Ok("1") {
+        OPT72.load(folder);
+    }
 }
 
 pub(super) fn identify(hash: &mut blake3::Hasher) {
     OPT38.identify(hash, b"opt38-rdna3-address-v1");
     OPT47.identify(hash, b"opt47-rdna3-heavy-address-v1");
     OPT55.identify(hash, b"opt55-rdna3-ranked-address-v1");
+    OPT72.identify(hash, b"opt72-gfx1100-gather-address-v1");
 }
 
 fn matches_original(variant: &Variant, bytes: &[u8], heap: u32, title: u32) -> bool {
@@ -140,12 +156,13 @@ pub(super) fn apply(key: &str, stage: &str, host: &mut HostShader) -> Option<&'s
             return None;
         }
         (OPT47.number, v)
-    } else {
-        let v = OPT55.find(key)?;
+    } else if let Some(v) = OPT55.find(key) {
         if !crate::opt55::enabled(55) {
             return None;
         }
         (OPT55.number, v)
+    } else {
+        (OPT72.number, OPT72.find(key)?)
     };
     if !matches_original(
         candidate,
@@ -182,6 +199,41 @@ mod tests {
     #[test]
     fn opt38_table_sorted_and_valid() {
         valid_table(PAIRS);
+    }
+
+    #[test]
+    fn opt72_gather_is_independent_of_previous_pairs() {
+        valid_table(GATHER);
+        let key = GATHER[0].0;
+        assert_eq!(GATHER.len(), 1);
+        assert!(PAIRS.iter().chain(HOT).chain(PROFILED).all(|v| v.0 != key));
+        assert!(!include_str!("opt24.rs").contains(key));
+    }
+
+    #[test]
+    fn opt72_only_loaded_variants_affect_manifest() {
+        let catalog = Catalog {
+            number: 72,
+            pairs: GATHER,
+            active: OnceLock::new(),
+        };
+        let mut h = blake3::Hasher::new();
+        let initial = h.finalize();
+        catalog.identify(&mut h, b"opt72-gfx1100-gather-address-v1");
+        assert_eq!(h.finalize(), initial);
+        let (key, original, _) = GATHER[0];
+        catalog.active.get_or_init(|| {
+            vec![Variant {
+                key,
+                original,
+                path: PathBuf::new(),
+                dxil: vec![1, 2],
+            }]
+        });
+        let variant = catalog.find(key).unwrap();
+        assert!(!matches_original(variant, b"wrong", 999_999, 606_782));
+        catalog.identify(&mut h, b"opt72-gfx1100-gather-address-v1");
+        assert_ne!(h.finalize(), initial);
     }
 
     #[test]

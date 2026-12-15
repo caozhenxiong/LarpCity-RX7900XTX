@@ -95,7 +95,7 @@ def rank(files):
         with path.open(encoding="utf-8-sig", errors="replace") as f:
             scores, names = source(f)
         labels.update(names)
-        recent = int(path.name.startswith(("reference-Opt69.", "play-Opt70")))
+        recent = int(path.name.startswith(("reference-Opt69.", "reference-Opt70.", "play-Opt70", "play-Opt73")))
         for key, cost in scores.items():
             ranked[key] = max(ranked.get(key, (0,0)), (recent, cost))
     order = sorted(ranked, key=lambda k: (-ranked[k][0], -ranked[k][1], k))

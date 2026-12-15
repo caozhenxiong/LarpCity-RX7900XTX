@@ -6105,7 +6105,10 @@ enum Late {
     Signal(crate::fence::FenceRef, u64),
 }
 
+pub(crate) mod opt71;
+
 struct Line {
+    opt71: opt71::Publication,
     line: Vec<Late>,
     /// The title memory the flights' shaders and read-backs may write
     /// (address, end), in order and joined.
@@ -6144,6 +6147,7 @@ unsafe impl Send for Line {}
 impl Line {
     const fn new() -> Self {
         Self {
+            opt71: opt71::Publication::EMPTY,
             line: Vec::new(),
             written: Vec::new(),
             by_copy: Vec::new(),
@@ -7466,6 +7470,10 @@ fn late_threads() {
 /// as waiting for the card. The caller may hold the submission lock: the
 /// thread that lands flights never takes it.
 fn relay_wait(why: usize, done: impl Fn(&Line) -> bool) {
+    relay_wait_for(why, None, done);
+}
+
+fn relay_wait_for(why: usize, ticket: Option<opt71::Ticket>, done: impl Fn(&Line) -> bool) {
     let mut line = line();
     if done(&line) {
         return;
@@ -7484,9 +7492,11 @@ fn relay_wait(why: usize, done: impl Fn(&Line) -> bool) {
     } else {
         crate::opt57::Wait::Relay
     });
+    let sample = ticket.and_then(|t| opt71::begin(&line, t));
     while !done(&line) {
         line = LINE_LANDED.wait(line).unwrap_or_else(|e| e.into_inner());
     }
+    let event = sample.map(|s| s.resumed(&line));
     drop(blocked57);
     drop(noted);
     drop(line);
@@ -7496,6 +7506,9 @@ fn relay_wait(why: usize, done: impl Fn(&Line) -> bool) {
     let us = waiting.elapsed().as_micros() as u64;
     LATE_STATS[12].fetch_add(us, Ordering::Relaxed);
     LATE_WAITED[why.min(10)].fetch_add(us, Ordering::Relaxed);
+    if let Some(event) = event {
+        opt71::record(event, us);
+    }
     SUBMISSION_US[1].fetch_add(us, Ordering::Relaxed);
 }
 
@@ -7557,6 +7570,9 @@ fn relay_worker() {
                 if n == 0 {
                     // The first thing is a flight the card has not run.
                     break Err(fences[0].unwrap_or((crate::queues::GRAPHICS, 0)));
+                }
+                if crate::opt56::probe71() {
+                    line.opt71.observed = now_us();
                 }
                 line.settling = true;
                 let items: Vec<Late> = line.line.drain(..n).collect();
@@ -7678,7 +7694,11 @@ fn late_line(frames: f64) {
         );
     }
     {
-        let w: Vec<f64> = LATE_WAITED.iter().map(|w| w.swap(0, Ordering::Relaxed) as f64 / 1000.0 / frames).collect();
+        let waited = LATE_WAITED.each_ref().map(|w| w.swap(0, Ordering::Relaxed));
+        if crate::opt56::probe71() {
+            opt71::waited(waited);
+        }
+        let w = waited.map(|us| us as f64 / 1000.0 / frames);
         tracing::debug!(
             "of the waiting for the card in settles, per frame, by what settled: a synchronous submission or present {:.1} ms, \
              a wait for a memory value {:.1}, title memory changed under shader writes {:.1}, \
@@ -7872,7 +7892,8 @@ fn late_line(frames: f64) {
         );
     }
     {
-        let r: Vec<f64> = RELAY_STATS.iter().map(|r| r.swap(0, Ordering::Relaxed) as f64 / frames).collect();
+        let relay = RELAY_STATS.each_ref().map(|v| v.swap(0, Ordering::Relaxed));
+        let r = relay.map(|v| v as f64 / frames);
         tracing::debug!(
             "the relay per frame: {:.1} flights landed in {:.1} landings by the thread that copies back, \
              beside the submitting thread; that thread waited {:.1} ms for the card with nothing to land and {:.1} ms for \
@@ -7884,8 +7905,12 @@ fn late_line(frames: f64) {
             r[3] / 1000.0,
             r[4] / 1000.0,
         );
-        if inflight_fetch() {
-            let i: Vec<f64> = INFLIGHT_STATS.iter().map(|i| i.swap(0, Ordering::Relaxed) as f64 / frames).collect();
+        let inflight = inflight_fetch().then(|| INFLIGHT_STATS.each_ref().map(|v| v.swap(0, Ordering::Relaxed)));
+        if crate::opt56::probe71() {
+            opt71::relay(relay, inflight);
+        }
+        if let Some(counts) = inflight {
+            let i = counts.map(|v| v as f64 / frames);
             tracing::debug!(
                 "card copies' pieces fetched inside their flights per frame: {:.1} pieces \
                  ({:.2} MB) merged with no fetch of their own; {:.1} landings fetched after their flight (the wait above), {:.1} of \
@@ -10468,6 +10493,7 @@ impl Host {
     fn relay_land(&self, items: Vec<Late>, fetch: &mut Option<RelayFetch>) {
         let _zone = larp_tracy::zone!("relay: land flights");
         let landing = std::time::Instant::now();
+        let probe = crate::opt56::probe71();
         let _phase = crate::vmcalls::enter(crate::vmcalls::Phase::RelayLand);
         {
             let flights: Vec<&Flight> = items
@@ -10526,6 +10552,7 @@ impl Host {
             }
         }
         // In the order given: what tells the title the card is done.
+        let merged = if probe { now_us() } else { 0 };
         let mut last = 0;
         let mut landed = Vec::new();
         for item in items {
@@ -10563,6 +10590,7 @@ impl Host {
             FINISHED.store(last, Ordering::SeqCst);
             presents_landed(last);
         }
+        let published = if probe { now_us() } else { 0 };
         self.log_messages();
         {
             let mut line = line();
@@ -10615,8 +10643,14 @@ impl Host {
             // lander ([`lander`]), which this landing's notice wakes: not
             // here, where every settle waits for the landing to end.
             *poke = true;
+            if probe {
+                line.opt71.returned(merged, published);
+            }
         }
         LINE_MOVED.notify_all();
+        if probe {
+            opt71::before_notify();
+        }
         LINE_LANDED.notify_all();
         // Only now, with no lock held and the waiters woken: the drops need
         // neither the line's lock nor the submission lock, and no waiter
@@ -11395,7 +11429,8 @@ impl Host {
         crate::submitzones::to(crate::submitzones::Place::Most);
         if most {
             // Until there are fewer, not until there are none.
-            relay_wait(WHY_MOST, |line| line.lists < LATE_MOST);
+            let ticket = opt71::Ticket::Quota(sent.timing.id, sent.timing.queue);
+            relay_wait_for(WHY_MOST, Some(ticket), |line| line.lists < LATE_MOST);
         } else {
             LINE_MOVED.notify_one();
         }
@@ -11549,13 +11584,17 @@ impl Host {
     /// `submitted` is the submission lock's value (held by the caller; the
     /// landing thread never takes it); `why` one of the `WHY_` places.
     /// Nothing happens if nothing flies.
-    fn settle(&self, _submitted: &mut [u64; 2], why: usize) {
+    fn settle(&self, submitted: &mut [u64; 2], why: usize) {
+        self.settle_for(submitted, why, None);
+    }
+
+    fn settle_for(&self, _submitted: &mut [u64; 2], why: usize, ticket: Option<opt71::Ticket>) {
         if !late() {
             return;
         }
         let _zone = larp_tracy::zone!("settle: every flight landed", "why {why}");
         let _phase = crate::vmcalls::enter(crate::vmcalls::Phase::RelayWait);
-        relay_wait(why, |line| line.line.is_empty() && !line.settling);
+        relay_wait_for(why, ticket, |line| line.line.is_empty() && !line.settling);
     }
 
     /// [`Host::execute`], or with `late` the first half of
@@ -11946,7 +11985,8 @@ impl Host {
         let flown = late;
         if flown && self.card_results_low() {
             let settling = std::time::Instant::now();
-            self.settle(&mut submitted, WHY_MOST);
+            let ticket = opt71::Ticket::Results(timeline.id, timeline.queue);
+            self.settle_for(&mut submitted, WHY_MOST, Some(ticket));
             settled += settling.elapsed();
         }
         // The pieces' uploads (`crate::pieces`): ahead of everything of
